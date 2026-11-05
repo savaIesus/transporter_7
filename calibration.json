@@ -1,0 +1,14 @@
+{
+  "settle_time": 0.5,
+  "stage_trace_time": 0.0,
+  "review_time": 0.5,
+  "jog_hold_steps": 500000,
+  "normal_steps": 9407,
+  "conveyor_speed": 18000,
+  "conveyor_accel": 60000,
+  "dist1_open_position": 360,
+  "dist2_bad_position": 0,
+  "dist2_cleanup_position": 360,
+  "axis_speed": 1300,
+  "axis_accel": 5000
+}
