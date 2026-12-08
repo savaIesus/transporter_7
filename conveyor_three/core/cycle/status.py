@@ -22,8 +22,8 @@ class CycleStatusMixin:
         """Позиции корпусов на ленте для мнемосхемы HMI.
 
         Показывает только корпуса, чьё наличие подтверждено правилом
-        part_presence: новый корпус входит в учёт до анализа, но пустая
-        ячейка не должна рисовать «призрак» в инспекционной зоне.
+        part_presence: новый корпус входит в учёт до анализа, но пустой
+        лоток не должен рисовать «призрак» в зоне входа.
         """
         line_parts = []
         for part in parts_snapshot:
@@ -105,7 +105,6 @@ class CycleStatusMixin:
                 and idle
                 and not operation_busy
             ),
-            "distributor_diagnostic": diagnostic_allowed,
             "camera_diagnostic": diagnostic_allowed,
             "vision_rule_diagnostic": diagnostic_allowed,
         }
@@ -146,7 +145,7 @@ class CycleStatusMixin:
         step_snapshot = self.current_step
         # В линию для HMI попадают только корпуса с подтверждённым
         # наличием: новый корпус появляется в схеме после проверки
-        # наличия, а не до неё (иначе пустая ячейка даёт «призрак»).
+        # наличия, а не до неё (иначе пустой лоток даёт «призрак»).
         visible_parts = [p for p in parts_snapshot if p.present]
         state_name = sm_snap["state"]
         jog_snapshot = self.jog.status if self.jog is not None else {}
@@ -202,7 +201,7 @@ class CycleStatusMixin:
                     float(self.review_seconds), 2,
                 ),
                 "settle_max": 5.0,
-                "review_max": 30.0,
+                "review_max": 5.0,
             },
             "timings_allowed": speed_allowed,
             "process": dict(self._process),

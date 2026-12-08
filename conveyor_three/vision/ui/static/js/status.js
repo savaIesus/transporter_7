@@ -13,27 +13,8 @@ function isInspectionDisplayPhase(phase) {
         || value.includes('PRESENCE')
         || value.includes('DECISION')
         || value.includes('RECORD')
-        || value === 'INSPECT_ANALYSIS'
+        || value === 'SPIDER_CHECK'
         || value === 'PUBLISH';
-}
-
-function updateOperationalAccordions(lineState) {
-    const fullyStopped = lineState === 'IDLE' || lineState === 'STOPPED';
-    if (els.statsBody) els.statsBody.classList.remove('is-collapsed');
-    if (els.statsSummary) els.statsSummary.classList.add('is-open');
-    if (els.distributorDiagnostics) {
-        const compact = !fullyStopped;
-        els.distributorDiagnostics.classList.toggle('controls-collapsed', compact);
-        els.distributorDiagnostics.querySelectorAll('.blade-diagnostic-grid').forEach(grid => {
-            grid.classList.toggle('is-collapsed', compact);
-        });
-    }
-}
-
-function setBladeMarkerPosition(marker, percent) {
-    if (!marker) return;
-    const normalized = Math.max(0, Math.min(100, Number(percent) || 0));
-    marker.style.left = `${normalized}%`;
 }
 
 // Очередность запросов статуса — избегаем наложения
@@ -91,8 +72,14 @@ async function fetchStatus() {
         }
     }
 
+    if (typeof updateBatchStatus === 'function') {
+        updateBatchStatus(status.batch || null);
+    }
     if (typeof updateArchiveStatus === 'function') {
         updateArchiveStatus(status.archive || null);
+    }
+    if (typeof updateYoloFeedbackStatus === 'function') {
+        updateYoloFeedbackStatus(status.yolo_tasks || null);
     }
 
     const lineStatusPayload = status.line_status || {};
@@ -123,6 +110,9 @@ async function fetchStatus() {
 
     const oldState = state.lineState;
     updateLineStatus(lineStatusPayload);
+    if (typeof updateOperatorStatus === 'function') {
+        updateOperatorStatus(status.operator || null);
+    }
     updateRecentParts(status.recent_parts || []);
     updateMode(status.mode || 'RULES');
 
@@ -139,7 +129,6 @@ function markUiOffline() {
     state.controlPending = false;
     state.startPending = false;
     state.jogTogglePending = false;
-    state.distributorDiagnosticPending = false;
     state.jogActive = false;
     state.jogBusy = false;
     if (typeof clearLivePullTimer === 'function') clearLivePullTimer();
@@ -150,7 +139,6 @@ function markUiOffline() {
     showControlError('Нет связи с backend. Все команды заблокированы.');
     releaseJogHoldBestEffort('backend offline');
     applyButtonsForState('OFFLINE', true, {});
-    updateDistributorDiagnosticControls({diagnostic_allowed: false, diagnostic_busy: true});
     if (els.analyzeSelectedFrame) els.analyzeSelectedFrame.disabled = true;
     updateViewModeControls();
     if (els.jogPanel) {
@@ -158,13 +146,15 @@ function markUiOffline() {
     }
     if (typeof updateThresholdsPanel === 'function') updateThresholdsPanel();
     if (typeof updateArchiveStatus === 'function') updateArchiveStatus(null);
+    if (typeof updateOperatorStatus === 'function') updateOperatorStatus(null);
+    if (typeof updateYoloFeedbackStatus === 'function') updateYoloFeedbackStatus(null);
     updateStateOverlay({state: 'OFFLINE', in_line: 0});
 }
 
 const PROCESS_PHASE_LABELS = {
     START_POSITIONING: 'ПОДГОТОВКА · ПОЗИЦИОНИРОВАНИЕ',
     READY: 'ЦИКЛ ЗАПУЩЕН',
-    INITIAL_INSPECTION: 'СТАРТ · КОНТРОЛЬ ПОД КАМЕРАМИ',
+    INITIAL_INSPECTION: 'СТАРТ · КОНТРОЛЬ ПОД INPUT',
     ROUTE_PREPARE: 'ДВИЖЕНИЕ · ПОДГОТОВКА МАРШРУТА',
     CONVEYOR_COMMAND: 'ДВИЖЕНИЕ · КОМАНДА ЛЕНТЕ',
     CONVEYOR_MOVING: 'ДВИЖЕНИЕ · ЛЕНТА В ХОДЕ',
@@ -174,15 +164,23 @@ const PROCESS_PHASE_LABELS = {
     SETTLE: 'СТОП · ЗАТУХАНИЕ ВИБРАЦИИ',
     CAMERA_CAPTURE: 'КАДР · ЗАХВАТ СТОП-КАДРА',
     CAPTURE: 'КАДР · ЗАХВАТ СТОП-КАДРА',
-    INSPECT_ANALYSIS: 'ИНСПЕКЦИЯ · АНАЛИЗ',
-    INSPECT_MODELS: 'ИНСПЕКЦИЯ · МОДЕЛИ',
-    INSPECT_PRESENCE: 'ИНСПЕКЦИЯ · ПРОВЕРКА НАЛИЧИЯ',
-    INSPECT_PRESENT: 'ИНСПЕКЦИЯ · НАЛИЧИЕ ПОДТВЕРЖДЕНО',
-    INSPECT_GEOMETRY: 'ИНСПЕКЦИЯ · ПОСТРОЕНИЕ ГЕОМЕТРИИ',
-    INSPECT_DECISION: 'ИНСПЕКЦИЯ · РЕШЕНИЕ ПРАВИЛ',
-    INSPECT_FRAME_RECORD: 'ИНСПЕКЦИЯ · ЗАПИСЬ РАЗМЕТКИ',
-    INSPECT_FRAME_RECORDED: 'ИНСПЕКЦИЯ · РАЗМЕТКА ГОТОВА',
-    INSPECT_RESULT_RECORDED: 'ИНСПЕКЦИЯ · РЕШЕНИЕ ЗАПИСАНО',
+    INPUT_ANALYSIS: 'INPUT · АНАЛИЗ',
+    INPUT_MODELS: 'INPUT · МОДЕЛИ',
+    INPUT_PRESENCE: 'INPUT · ПРОВЕРКА НАЛИЧИЯ',
+    INPUT_PRESENT: 'INPUT · НАЛИЧИЕ ПОДТВЕРЖДЕНО',
+    INPUT_GEOMETRY: 'INPUT · ПОСТРОЕНИЕ ГЕОМЕТРИИ',
+    INPUT_DECISION: 'INPUT · РЕШЕНИЕ ПРАВИЛ',
+    INPUT_FRAME_RECORD: 'INPUT · ЗАПИСЬ РАЗМЕТКИ',
+    INPUT_FRAME_RECORDED: 'INPUT · РАЗМЕТКА ГОТОВА',
+    INPUT_RESULT_RECORDED: 'INPUT · РЕШЕНИЕ ЗАПИСАНО',
+    SPIDER_CHECK: 'SPIDER/TOP · ПОДГОТОВКА',
+    SPIDER_ANALYSIS: 'SPIDER/TOP · АНАЛИЗ',
+    SPIDER_MODELS: 'SPIDER/TOP · МОДЕЛИ',
+    SPIDER_GEOMETRY: 'SPIDER/TOP · ПОСТРОЕНИЕ ГЕОМЕТРИИ',
+    SPIDER_DECISION: 'SPIDER/TOP · ОКОНЧАТЕЛЬНОЕ РЕШЕНИЕ',
+    SPIDER_FRAME_RECORD: 'SPIDER/TOP · ЗАПИСЬ РАЗМЕТКИ',
+    SPIDER_FRAME_RECORDED: 'SPIDER/TOP · РАЗМЕТКА ГОТОВА',
+    SPIDER_RESULT_RECORDED: 'SPIDER/TOP · РЕШЕНИЕ ЗАПИСАНО',
     ANALYSIS: 'АНАЛИЗ · МОДЕЛИ И ГЕОМЕТРИЯ',
     ANALYSIS_REVIEW: 'РЕВЬЮ · ПРОСМОТР РЕЗУЛЬТАТА',
     STEP_COMPLETE: 'ИТОГ · ШАГ ЗАВЕРШЁН',
@@ -196,13 +194,13 @@ const PROCESS_PHASE_LABELS = {
     STOPPED: 'ОСТАНОВЛЕНО · ЛИНИЯ ПУСТА',
     JOG: 'JOG · РУЧНОЕ ПЕРЕМЕЩЕНИЕ',
     JOG_HOLD: 'JOG · УДЕРЖИВАЕМОЕ ДВИЖЕНИЕ',
+    JOG_STEP: 'JOG · ПЕРЕМЕЩЕНИЕ НА 1 ШАГ',
     JOG_STOPPED: 'JOG · ДВИЖЕНИЕ ОСТАНОВЛЕНО',
     SELECTED_ANALYSIS: 'ДИАГНОСТИКА · АНАЛИЗ КАДРА',
     SELECTED_MODEL_ANALYSIS: 'ДИАГНОСТИКА · МОДЕЛИ И ПРАВИЛА',
     SELECTED_MODEL_READY: 'ДИАГНОСТИКА · РЕЗУЛЬТАТ ГОТОВ',
     CAMERA_DIAGNOSTIC: 'ДИАГНОСТИКА · КАМЕРЫ',
     VISION_RULE_DIAGNOSTIC: 'ДИАГНОСТИКА · МОДЕЛИ И ПРАВИЛА',
-    DISTRIBUTOR_DIAGNOSTIC: 'ДИАГНОСТИКА · РАСПРЕДЕЛИТЕЛЬ',
     DIAGNOSTIC_DONE: 'ДИАГНОСТИКА · ПРОВЕРКА ЗАВЕРШЕНА',
     FAULT: 'АВАРИЯ · ЦИКЛ ОСТАНОВЛЕН',
     OFFLINE: 'НЕТ СВЯЗИ',
@@ -215,10 +213,13 @@ const PROCESS_STAGE_PHASES = {
     SETTLE: new Set(['CONVEYOR_CONFIRMED', 'PART_TRANSFER', 'SETTLE']),
     CAPTURE: new Set(['CAMERA_CAPTURE', 'CAPTURE']),
     ANALYSIS: new Set([
-        'ANALYSIS', 'INSPECT_ANALYSIS', 'INSPECT_MODELS',
-        'INSPECT_PRESENCE', 'INSPECT_PRESENT', 'INSPECT_GEOMETRY',
-        'INSPECT_DECISION', 'INSPECT_FRAME_RECORD', 'INSPECT_FRAME_RECORDED',
-        'INSPECT_RESULT_RECORDED', 'VISION_RULE_DIAGNOSTIC',
+        'ANALYSIS', 'INPUT_ANALYSIS', 'INPUT_MODELS', 'INPUT_PRESENCE',
+        'INPUT_PRESENT', 'INPUT_GEOMETRY', 'INPUT_DECISION',
+        'INPUT_FRAME_RECORD',
+        'INPUT_FRAME_RECORDED', 'INPUT_RESULT_RECORDED', 'SPIDER_CHECK',
+        'SPIDER_ANALYSIS', 'SPIDER_MODELS', 'SPIDER_GEOMETRY',
+        'SPIDER_DECISION', 'SPIDER_FRAME_RECORD', 'SPIDER_FRAME_RECORDED',
+        'SPIDER_RESULT_RECORDED', 'VISION_RULE_DIAGNOSTIC',
         'SELECTED_MODEL_ANALYSIS', 'SELECTED_MODEL_READY',
     ]),
     REVIEW: new Set(['ANALYSIS_REVIEW']),
@@ -232,22 +233,137 @@ function processStageForPhase(phase) {
     return PROCESS_STAGE_ORDER.find(stage => PROCESS_STAGE_PHASES[stage].has(phase)) || null;
 }
 
-function updateProcessStageTrack(stage, lineState) {
-    const track = els.processStageTrack || document.getElementById('process-stage-track');
-    if (!track) return;
-    const activeState = String(lineState || 'IDLE').toUpperCase();
-    track.classList.toggle('is-paused', activeState === 'PAUSED');
-    track.dataset.lineState = activeState;
-    const resetTrack = !stage && ['IDLE', 'STOPPED', 'OFFLINE'].includes(activeState);
-    const effectiveStage = stage || (resetTrack ? null : (track.dataset.activeStage || null));
-    track.dataset.activeStage = effectiveStage || '';
-    const activeIndex = PROCESS_STAGE_ORDER.indexOf(effectiveStage);
-    track.querySelectorAll('[data-process-stage]').forEach(node => {
-        const nodeStage = String(node.dataset.processStage || '').toUpperCase();
-        const nodeIndex = PROCESS_STAGE_ORDER.indexOf(nodeStage);
-        node.classList.toggle('is-active', nodeStage === effectiveStage);
-        node.classList.toggle('is-done', activeIndex >= 0 && nodeIndex >= 0 && nodeIndex < activeIndex);
-    });
+// ─── Барабан статуса: настоящая прокрутка ленты надписей ─────────────
+// Внутри окна .process-phase-label лежит лента из ячеек высотой ровно в
+// одно окно. Каждая смена статуса физически двигает ленту вниз: прежняя
+// надпись уходит за нижнюю кромку, промежуточные проскальзывают мимо,
+// следующая приходит сверху и «досаживается» на место. Быстрые смены фаз
+// складываются в очередь, поэтому барабан не дёргается и не отстаёт.
+const PHASE_REEL_BASE_MS = 620;
+const PHASE_REEL_MIN_MS = 320;
+const PHASE_REEL_MAX_QUEUE = 3;
+
+const _phaseReel = {
+    current: null,
+    queue: [],
+    history: [],
+    busy: false,
+    token: 0,
+};
+
+function phaseReelParts() {
+    return {
+        label: els.processPhaseLabel || document.getElementById('process-phase-label'),
+        reel: els.processPhaseReel || document.getElementById('process-phase-reel'),
+        announce: els.processPhaseAnnounce || document.getElementById('process-phase-announce'),
+    };
+}
+
+function phaseReelCell(text, spinning) {
+    const cell = document.createElement('div');
+    cell.className = spinning ? 'process-phase-cell is-spin' : 'process-phase-cell';
+    const textNode = document.createElement('span');
+    textNode.className = 'process-phase-cell-text';
+    textNode.textContent = normalizeDisplayText(text);
+    cell.appendChild(textNode);
+    return cell;
+}
+
+function phaseReelLand(reel, text, announce) {
+    reel.classList.remove('is-rolling');
+    reel.style.removeProperty('--reel-offset');
+    reel.style.removeProperty('--reel-duration');
+    reel.style.transform = 'translateY(0)';
+    reel.replaceChildren(phaseReelCell(text, false));
+    if (announce) setIfChanged(announce, text);
+}
+
+function phaseReelPlayNext() {
+    const drum = _phaseReel;
+    const { label, reel, announce } = phaseReelParts();
+    if (!label || !reel) { drum.busy = false; return; }
+    if (drum.current === null) {
+        const first = reel.querySelector('.process-phase-cell-text');
+        drum.current = first ? first.textContent : '—';
+    }
+    if (!drum.queue.length) { drum.busy = false; return; }
+    const next = drum.queue.shift();
+    if (next === drum.current) { phaseReelPlayNext(); return; }
+    drum.busy = true;
+
+    const reduceMotion = typeof window !== 'undefined' && window.matchMedia
+        && window.matchMedia('(prefers-reduced-motion: reduce)').matches;
+    if (reduceMotion) {
+        drum.history.push(drum.current);
+        if (drum.history.length > 2) drum.history.shift();
+        drum.current = next;
+        phaseReelLand(reel, next, announce);
+        drum.busy = false;
+        phaseReelPlayNext();
+        return;
+    }
+
+    // При накопившейся очереди крутим коротко и без промежуточных ячеек,
+    // чтобы лента успевала за фазами по 100..300 мс.
+    const spinCells = drum.queue.length ? [] : drum.history.slice(-2).reverse();
+    // Сверху вниз: первая ячейка — новый статус, последняя — текущий.
+    // Стартуем с отрицательного смещения, поэтому в окне видна именно
+    // последняя ячейка; лента опускается к нулю и приводит новую сверху.
+    const texts = [next, ...spinCells, drum.current];
+    reel.replaceChildren(...texts.map((text, index) =>
+        phaseReelCell(text, index > 0 && index < texts.length - 1)));
+    const firstCell = reel.firstElementChild;
+    const measured = firstCell ? firstCell.getBoundingClientRect().height : 0;
+    const cellHeight = measured > 0 ? measured : 34;
+    const distance = (texts.length - 1) * cellHeight;
+    const duration = Math.max(
+        PHASE_REEL_MIN_MS,
+        Math.round(PHASE_REEL_BASE_MS / (1 + drum.queue.length * 0.5)),
+    );
+    reel.style.setProperty('--reel-offset', `-${distance}px`);
+    reel.style.setProperty('--reel-duration', `${duration}ms`);
+    reel.style.transform = `translateY(-${distance}px)`;
+    void reel.offsetWidth;                  // перезапуск CSS-анимации
+    reel.classList.add('is-rolling');
+
+    const token = ++drum.token;
+    let finished = false;
+    let fallback = null;
+    const finish = () => {
+        if (finished || token !== drum.token) return;
+        finished = true;
+        if (fallback !== null) clearTimeout(fallback);
+        reel.removeEventListener('animationend', onEnd);
+        drum.history.push(drum.current);
+        if (drum.history.length > 2) drum.history.shift();
+        drum.current = next;
+        phaseReelLand(reel, next, announce);
+        drum.busy = false;
+        phaseReelPlayNext();
+    };
+    const onEnd = (event) => {
+        if (!event || event.target === reel) finish();
+    };
+    reel.addEventListener('animationend', onEnd);
+    fallback = setTimeout(finish, duration + 140);
+}
+
+function rollPhaseReel(label) {
+    const drum = _phaseReel;
+    if (drum.current === null) {
+        const { reel } = phaseReelParts();
+        const first = reel && reel.querySelector('.process-phase-cell-text');
+        drum.current = first ? first.textContent : '—';
+    }
+    const latest = drum.queue.length
+        ? drum.queue[drum.queue.length - 1]
+        : drum.current;
+    if (label === latest) return;
+    drum.queue.push(label);
+    if (drum.queue.length > PHASE_REEL_MAX_QUEUE) {
+        drum.queue.splice(0, drum.queue.length - PHASE_REEL_MAX_QUEUE);
+    }
+    if (!drum.busy) phaseReelPlayNext();
 }
 
 function updateProcessPhaseLabel(lineState, process = {}) {
@@ -261,25 +377,12 @@ function updateProcessPhaseLabel(lineState, process = {}) {
     const label = hasProcessPhase
         ? (mappedLabel || processLabel || phase.replace(/_/g, ' '))
         : lineStateLabel(activeState);
-    const detailParts = [];
-    if (processLabel && processLabel !== label) detailParts.push(processLabel);
-    if (process.part_id != null) detailParts.push(`КОРПУС \u2116\u00a0${process.part_id}`);
-    const captureRoles = Array.isArray(process.capture_roles) ? process.capture_roles : [];
-    if (captureRoles.length && isInspectionDisplayPhase(phase)) {
-        detailParts.push(`КАМЕР: ${captureRoles.length}`);
-    }
-    if (!detailParts.length && hasProcessPhase && (mappedLabel || processLabel)) {
-        detailParts.push(mappedLabel || processLabel);
-    }
-    const detail = detailParts.join(' · ') || lineStateLabel(activeState);
     const processStep = process.step != null ? process.step : null;
-    setIfChanged(phaseEl, label);
+    rollPhaseReel(label);
     if (els.processPhaseStep && processStep !== null) setIfChanged(els.processPhaseStep, `ШАГ ${processStep}`);
     phaseEl.dataset.lineState = activeState;
     phaseEl.dataset.processPhase = phase;
-    phaseEl.title = detail;
     phaseEl.style.opacity = '1';
-    updateProcessStageTrack(processStageForPhase(phase), activeState);
     if (activeState === 'FAULT' || activeState === 'OFFLINE') phaseEl.style.color = 'var(--bad)';
     else if (activeState === 'PAUSED' || activeState === 'STOPPING') phaseEl.style.color = 'var(--warn)';
     else if (processStageForPhase(phase) === 'CAPTURE' || processStageForPhase(phase) === 'SETTLE') phaseEl.style.color = 'var(--warn)';
@@ -295,15 +398,20 @@ function updateLineStatus(ls) {
     state.lineState = lineState;
     state.serverExitRequested = exitRequested;
     if (!['IDLE', 'STOPPED'].includes(lineState)) state.startPending = false;
-    updateOperationalAccordions(lineState);
 
     updateProcessPhaseLabel(lineState, ls.process || {});
-    setIfChanged(els.metricStep, ls.step || 0);
 
     updateConveyorSpeed(ls);
     updateInspectionTimings(ls);
     state.backendControls = ls.controls || {};
     applyButtonsForState(lineState, exitRequested, state.backendControls);
+    // Состояние линии изменилось: синхронизируем morph кнопки возврата
+    // сразу, не дожидаясь следующего опроса /api/batches.
+    if (typeof syncBatchManagementButtons === 'function') {
+        syncBatchManagementButtons();
+    } else if (typeof syncActiveBatchReturn === 'function') {
+        syncActiveBatchReturn();
+    }
     updateViewModeControls();
 
     setIfChanged(els.statTotal, ls.total || 0);
@@ -316,41 +424,41 @@ function updateLineStatus(ls) {
     setIfChanged(els.statInline, `${inLine} / ${LINE_SLOT_COUNT}`);
 
     const process = ls.process || {};
-    _updateDistributorRoute(ls);
     updateLineCells(ls.line_parts || [], process);
-    updateDistributorDiagnosticControls(ls);
     updateSelectedAnalysisStatus(ls);
-
-    // В блоке распределителя остались только ползунки: бегунки двигаются
-    // по координатам осей, текстовые значения из HMI убраны.
-    const d1Pos = Math.max(0, Number(ls.dist1_position || 0));
-    const d1Max = Math.max(1, Number(ls.dist1_max || 340));
-    if (els.dist1Blade) {
-        const d1Percent = Math.max(0, Math.min(100, d1Pos / d1Max * 100));
-        setBladeMarkerPosition(els.dist1Blade, d1Percent);
-    }
-
-    const d2Pos = Math.max(0, Number(ls.dist2_position || 0));
-    const d2Max = Math.max(1, Number(ls.dist2_max || 340));
-    if (els.dist2Blade) {
-        const d2Percent = Math.max(0, Math.min(100, d2Pos / d2Max * 100));
-        setBladeMarkerPosition(els.dist2Blade, d2Percent);
-    }
 
     updateJogState(ls.jog || null);
     updateStateOverlay(ls);
     handleJogAutoToggle(lineState, ls.jog || null);
 
-    if (typeof updatePanelFace === 'function') updatePanelFace(ls);
+    // Правая панель статична: при переходах состояний меняется только
+    // баннер причины аварии вверху колонки.
+    updateFaultBanner(ls);
 
     if (typeof updateThresholdsPanel === 'function') updateThresholdsPanel();
     if (typeof updateArchiveButton === 'function') updateArchiveButton();
 }
 
+// Причина аварии — постоянный баннер вверху правой панели. Отдельного
+// «лица АВАРИЯ» больше нет, а собственный элемент не конфликтует с
+// #control-error (ошибки команд) и не теряется при поллинге.
+function updateFaultBanner(ls) {
+    const banner = els.faultBanner;
+    if (!banner) return;
+    if (ls.state === 'FAULT') {
+        const reason = String(ls.fault_reason || '').trim() || 'Линия остановлена.';
+        setIfChanged(banner, `АВАРИЯ: ${reason}`);
+        banner.classList.remove('is-hidden');
+    } else {
+        banner.classList.add('is-hidden');
+        setIfChanged(banner, '');
+    }
+}
+
 // ─── Line cells ──────────────────────────────────────────────
 const _lineTokens = new Map();
-// Bodies removed by the backend at +3 remain physically on the stencil until
-// the next conveyor step carries them to +4.
+// Bodies removed by the backend at +7 remain physically on the stencil until
+// the next conveyor step carries them to +8.
 const _lineDepartingTokens = new Set();
 let _lineSyncDone = false;
 let _appliedLineParts = [];
@@ -421,45 +529,6 @@ function _applyTokenCategory(el, category) {
 }
 
 
-const ROUTE_CATEGORIES = ['GOOD', 'BAD', 'CLEANUP'];
-
-function _resolveDistributorRoute(ls) {
-    const parts = Array.isArray(ls.line_parts) ? ls.line_parts : [];
-    const process = ls.process || {};
-    const phaseText = String(process.phase || '').toUpperCase();
-    const routingPhase = phaseText.includes('ROUTE') || phaseText.includes('DROP');
-    let part = null;
-    if (routingPhase && process.part_id != null) {
-        part = parts.find(item => Number(item.id) === Number(process.part_id)) || null;
-    }
-    if (!part) part = parts.find(item => Number(item.position) === 7) || null;
-    let category = part ? String(part.category || '').toUpperCase() : '';
-    if (!ROUTE_CATEGORIES.includes(category)) category = '';
-    if (!category) {
-        const d1State = String(ls.dist1_state || '').toUpperCase();
-        const d1ToDist2 = ['TO_DIST2', 'MOVING_TO_DIST2'].includes(d1State)
-            || (d1State !== 'MOVING_TO_GOOD' && Number(ls.dist1_position || 0) > 0);
-        // Если деталей на +3 нет (в частности, при ручной диагностике),
-        // цвет обязан всё равно показывать выбранное положение заслонок.
-        // Раньше fallback назначал только BAD/CLEANUP, поэтому возврат
-        // DIST1 в GOOD снимал все route-классы и панель теряла зелёный цвет.
-        category = d1ToDist2
-            ? (String(ls.dist2_target || '').toUpperCase() === 'CLEANUP' ? 'CLEANUP' : 'BAD')
-            : 'GOOD';
-    }
-    return category;
-}
-
-function _updateDistributorRoute(ls) {
-    const panel = els.distributorDiagnostics;
-    if (!panel) return;
-    panel.classList.remove('route-good', 'route-bad', 'route-cleanup');
-    const category = _resolveDistributorRoute(ls);
-    if (category === 'GOOD') panel.classList.add('route-good');
-    else if (category === 'BAD') panel.classList.add('route-bad');
-    else if (category === 'CLEANUP') panel.classList.add('route-cleanup');
-}
-
 function _removeStencilToken(token) {
     (token.pieces || []).forEach(piece => piece.remove());
     if (token.exitTimer) clearTimeout(token.exitTimer);
@@ -491,29 +560,29 @@ function updateLineCells(lineParts, process = {}) {
         const wasInDropWindow = _lineTokens.get(id)?.position === LINE_DROP_POS;
         // Статус во время хода относится к позиции до подтверждения остановки.
         // Визуально все корпуса делают один и тот же непрерывный шаг. После
-        // подтверждения корпус остаётся виден в +4 до отдельного падения.
-        // «dropping» на +3 означает, что корпус уже прошёл заслонки и падает
-        // в +4 — кроме фазы ROUTE_PREPARE, где маршрут ещё только готовится,
+        // подтверждения корпус остаётся виден в +8 до отдельного падения.
+        // «dropping» на +7 означает, что корпус уже прошёл заслонки и падает
+        // в +8 — кроме фазы ROUTE_PREPARE, где маршрут ещё только готовится,
         // а лента стоит. Поэтому не полагаемся только на то, что фронтенд
         // успел увидеть фазу хода: если ход пропущен (редкий медленный тик),
-        // корпус всё равно уезжает в +4 и падает, а не «замирает» на +3.
-        if (moving) position = part.dropping ? LINE_DROP_POS : Math.min(position + 1, LINE_DROP_POS);
-        else if (part.dropping && (wasInDropWindow || phase !== 'ROUTE_PREPARE')) position = LINE_DROP_POS;
+        // корпус всё равно уезжает в +8 и падает, а не «замирает» на +7.
+        if (moving) position = part.dropping ? 8 : Math.min(position + 1, LINE_DROP_POS);
+        else if (part.dropping && (wasInDropWindow || phase !== 'ROUTE_PREPARE')) position = 8;
         wanted.set(id, {position, category, dropping: !!part.dropping});
     }
 
-    // Удалённый из статуса корпус уже стоит в +4: только теперь он падает
-        // под вагон. Никакого исчезновения или выхода во время горизонтального
-        // шага нет.
+    // Удалённый из статуса корпус уже стоит в +8: только теперь он падает
+    // под вагон. Никакого исчезновения или выхода во время горизонтального
+    // шага нет.
     for (const [id, token] of [..._lineTokens.entries()]) {
         if (wanted.has(id)) continue;
         _lineTokens.delete(id);
         if (token.position === LINE_DROP_POS) {
             token.pieces.forEach(piece => piece.classList.add('token-exiting'));
             token.exitTimer = setTimeout(() => _removeStencilToken(token), dropDuration);
-        } else if (token.position === LINE_SORT_POS) {
+        } else if (token.position === 7) {
             // The logical list may release a body at sorting before the next
-            // step. Keep its physical body visible until that step reaches +4.
+            // step. Keep its physical body visible until that step reaches +8.
             token.departing = true;
             token.movedToExit = false;
             _lineDepartingTokens.add(token);
@@ -524,8 +593,8 @@ function updateLineCells(lineParts, process = {}) {
 
     for (const token of [..._lineDepartingTokens]) {
         token.previousPosition = token.position;
-        if (moving && token.position === LINE_SORT_POS) {
-            token.position = LINE_DROP_POS;
+        if (moving && token.position === 7) {
+            token.position = 8;
             token.movedToExit = true;
         } else if (!moving && token.position === LINE_DROP_POS && token.movedToExit && !token.exitTimer) {
             token.pieces.forEach(piece => piece.classList.add('token-exiting'));
@@ -558,7 +627,7 @@ function updateLineCells(lineParts, process = {}) {
         const center = rects[token.position].left + rects[token.position].width / 2;
         const left = center - bodyWidth / 2;
         token.bodyLeft = left;
-        for (let pos = 0; pos <= LINE_DROP_POS; pos += 1) {
+        for (let pos = 0; pos <= 8; pos += 1) {
             const r = rects[pos];
             if (Math.min(left + bodyWidth, r.left + r.width) > Math.max(left, r.left)) {
                 const list = visibleByCell.get(pos) || [];
@@ -609,7 +678,7 @@ function updateLineCells(lineParts, process = {}) {
                 piece.style.left = targetLeft;
             }
             piece.textContent = `\u2116\u00a0${token.id}`;
-            piece.title = `Корпус \u2116\u00a0${token.id} · ${categoryLabel(token.category)}`;
+            piece.setAttribute('aria-label', `Корпус \u2116\u00a0${token.id} · ${categoryLabel(token.category)}`);
             nextPieces.push(piece);
         }
         token.pieces.forEach(piece => { if (!nextPieces.includes(piece)) piece.remove(); });

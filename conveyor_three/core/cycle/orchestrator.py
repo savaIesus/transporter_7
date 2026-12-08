@@ -59,6 +59,8 @@ class ProductionCycle(
 
     JOG_ALLOWED_STATES = ("IDLE", "STOPPED", "PAUSED")
 
+    FRAME_ANALYSIS_GROUPS = ("INSPECT",)
+
     def __init__(
         self,
         conveyor,
@@ -428,7 +430,7 @@ class ProductionCycle(
                             self._handle_fault(f"Ошибка ручного управления лентой: {jog_error}")
                             continue
                         if (
-                            self._process.get("phase") == "JOG_HOLD"
+                            self._process.get("phase") in ("JOG_HOLD", "JOG_STEP")
                             and not jog_status.get("busy")
                         ):
                             self._set_process(
@@ -577,8 +579,9 @@ class ProductionCycle(
             "time":      time.time(),
         }
         # UI получает только лёгкую ссылку на архивную запись. Само
-        # изображение не копируется в recent-кэш и не исчезает из архива,
-        # когда деталь покидает последние десять.
+        # изображение не копируется в recent-кэш: archive хранит
+        # изображения только последних корпусов, а метаданные и статистику
+        # партии не трогает.
         if self.archive:
             try:
                 archive_info = self.archive.get_part_info(part.id)

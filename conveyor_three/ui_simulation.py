@@ -10,7 +10,9 @@ stop the simulated conveyor.
 from __future__ import annotations
 
 import argparse
+import json
 import math
+import os
 import signal
 import threading
 from dataclasses import dataclass
@@ -26,6 +28,60 @@ from vision.ui.server.server import CAMERA_ORDER, UIServer
 # Ручной ход (JOG) разрешён в тех же состояниях, что и в production:
 # IDLE / STOPPED / PAUSED. Пауза — это как раз коррекция положения ленты.
 JOG_ALLOWED_STATES = ("IDLE", "STOPPED", "PAUSED")
+
+# Пределы скорости ленты совпадают с hardware.conveyor.Conveyor и
+# ползунком HMI (25..100 % от максимума).
+CONVEYOR_SPEED_MIN = 5000
+CONVEYOR_SPEED_MAX = 20000
+
+# Параметры линии (скорость ленты и паузы инспекции) переживают
+# перезапуск симулятора: выбранные оператором значения хранятся в
+# игнорируемой git папке архива, рядом с данными симуляции.
+LINE_SETTINGS_PATH = os.path.join(
+    "archive", "ui_simulation", "line_settings.json",
+)
+
+
+def _is_saved_pause(value, maximum: float) -> bool:
+    return (
+        isinstance(value, (int, float))
+        and not isinstance(value, bool)
+        and math.isfinite(float(value))
+        and 0.0 <= float(value) <= maximum
+    )
+
+
+def load_saved_line_settings(path: str) -> dict:
+    """Прочитать сохранённые параметры линии.
+
+    Отсутствие файла или битое содержимое — не ошибка: возвращается
+    пустой словарь, и симуляция стартует с параметрами по умолчанию.
+    """
+    try:
+        with open(path, encoding="utf-8") as stream:
+            data = json.load(stream)
+    except (OSError, ValueError):
+        return {}
+    return data if isinstance(data, dict) else {}
+
+
+def save_line_settings(values: dict, path: str) -> None:
+    """Атомарно сохранить параметры линии симулятора.
+
+    Ошибка записи не прерывает симуляцию: значение уже применено
+    в памяти, файл лишь помогает пережить перезапуск.
+    """
+    try:
+        parent = os.path.dirname(path)
+        if parent:
+            os.makedirs(parent, exist_ok=True)
+        temporary = f"{path}.tmp"
+        with open(temporary, "w", encoding="utf-8") as stream:
+            json.dump(values, stream, ensure_ascii=False, indent=2)
+            stream.write("\n")
+        os.replace(temporary, path)
+    except OSError as exc:
+        print(f"[SIM] Не удалось сохранить параметры линии: {exc}")
 
 
 PROCESS_LABELS = {
@@ -45,12 +101,11 @@ PROCESS_LABELS = {
     "PUBLISH": "Публикация результата контроля",
     "STOPPING": "Остановка",
     "STOPPED": "Линия остановлена и пуста",
-    "PAUSE_REQUESTED": "Пауза будет применена на границе шага",
     "PAUSED": "Пауза линии",
     "SELECTED_MODEL_ANALYSIS": "Анализ выбранного стоп-кадра",
     "JOG_HOLD": "JOG: удерживаемое движение ленты",
+    "JOG_STEP": "JOG: перемещение ленты на 1 шаг",
     "JOG_STOPPED": "JOG: движение ленты остановлено",
-    "DISTRIBUTOR_DIAGNOSTIC": "Проверка распределителя",
     "CAMERA_DIAGNOSTIC": "Проверка трёх камер",
     "VISION_RULE_DIAGNOSTIC": "Проверка моделей и правил",
 }
@@ -85,9 +140,10 @@ class LineSimulation:
     CAMERA_STAGE_SECONDS = 0.13
     REVIEW_SECONDS = 2.0
     CATEGORIES = ("GOOD", "BAD", "CLEANUP", "GOOD", "GOOD", "BAD")
-    INSPECT_STAGES = ("LEFT", "MIDDLE", "RIGHT")
+    INPUT_STAGES = ("INPUT_LEFT", "INPUT_RIGHT")
+    CONTROL_STAGES = ("SPIDER_LEFT", "SPIDER_RIGHT", "SPIDER_IN", "SPIDER_OUT", "TOP")
 
-    def __init__(self, server: UIServer):
+    def __init__(self, server: UIServer, settings_path: str | None = None):
         self.server = server
         self._lock = threading.Lock()
         self._wake = threading.Event()
@@ -102,9 +158,16 @@ class LineSimulation:
         # Ручной ход (JOG) двигает ЛЕНТУ, а не распределитель. Это отдельная
         # координата виртуального конвейера, ограниченная как физическая ось.
         self.conveyor_speed = 18000
-        # Паузы инспекции меняются из HMI и живут до перезапуска симулятора.
+        # Паузы инспекции такие же настраиваемые, как в production:
+        # до съёмки (затухание вибрации) и на просмотр результата.
         self.settle_seconds = float(self.SETTLE_SECONDS)
         self.review_seconds = float(self.REVIEW_SECONDS)
+        # Параметры линии переживают перезапуск симулятора: значения
+        # оператора читаются из JSON-файла. В тестах путь не задаётся —
+        # симуляция остаётся чисто в памяти, без записи на диск.
+        self.settings_path = settings_path
+        if settings_path:
+            self._restore_line_settings(settings_path)
         self.conveyor_position = 0
         self.conveyor_max = 340
         self.jog_active = False
@@ -118,14 +181,24 @@ class LineSimulation:
         self.parts: list[SimPart] = []
         self.egress: SimPart | None = None
         # The first production cycle may start with a body already under
-        # the cameras; mirror the hardware's no-motion initial inspection.
+        # INPUT; mirror the hardware's no-motion initial inspection.
         self._await_initial_inspection = False
-        # Как в ProductionCycle: пауза запрашивается сразу, а применяется
-        # только на границе шага — после SETTLE и до CAPTURE.
-        self._pause_requested = False
         self.recent: list[dict] = []
         self.counts = {"total": 0, "good": 0, "bad": 0, "cleanup": 0}
+        self.server.on_archive_changed = self._replace_archive
         self.thread = threading.Thread(target=self._run, name="ui-simulation", daemon=True)
+
+    def _replace_archive(self, archive):
+        """Keep simulator numbering and visible totals aligned with selection."""
+        with self._lock:
+            self.next_id = getattr(archive, "next_part_id", 1) if archive else 1
+            counts = getattr(archive, "_batch_stats", {}) if archive else {}
+            self.counts = {
+                key: int(counts.get(key, 0) or 0)
+                for key in ("total", "good", "bad", "cleanup")
+            }
+            self.recent = []
+            self.step = 0
 
     def _open_next_archive_batch(self) -> None:
         """A new production launch must never append to a closed ZIP batch."""
@@ -134,8 +207,22 @@ class LineSimulation:
             return
         self.server.archive = PartArchive(
             root_folder=archive.root_folder,
+            operator=self.server.operator_name,
         )
         self.archive_compressed = False
+
+    def can_switch_operator(self) -> bool:
+        with self._lock:
+            return self.state in ("IDLE", "STOPPED") and (
+                self.archive_compressed
+                or self.server.archive is None
+                or self.server.archive.can_reconfigure()
+            )
+
+    def on_operator_changed(self, _operator: str) -> None:
+        with self._lock:
+            if self.state in ("IDLE", "STOPPED") and self.archive_compressed:
+                self._open_next_archive_batch()
 
     def start(self) -> bool:
         with self._lock:
@@ -155,12 +242,7 @@ class LineSimulation:
                 )
                 self.thread.start()
             self._open_next_archive_batch()
-            # Как ProductionCycle.request_start: сначала выходим из JOG,
-            # иначе после удержания кнопки остаётся jog_busy и стрелки
-            # «залипают» до следующего release.
             self.jog_active = False
-            self.jog_busy = False
-            self._pause_requested = False
             # A launch begins with the same special initial inspection as
             # ProductionCycle: do not advance the virtual belt first.
             self._await_initial_inspection = not self.parts and self.egress is None
@@ -190,14 +272,14 @@ class LineSimulation:
         return True
 
     def set_conveyor_speed(self, speed: int) -> bool:
-        if type(speed) is not int or not 5000 <= speed <= 20000:
+        if type(speed) is not int or not CONVEYOR_SPEED_MIN <= speed <= CONVEYOR_SPEED_MAX:
             raise ValueError("Недопустимая скорость")
         with self._lock:
-            if (self.state not in ("IDLE", "STOPPED") or self.jog_busy
-                    or self.selected_role is not None):
+            if self.state not in ("IDLE", "STOPPED") or self.jog_busy:
                 return False
             self.conveyor_speed = speed
-        self._publish(self._rest_phase())
+        self._persist_line_settings()
+        self._publish("IDLE")
         return True
 
     def set_inspection_timings(
@@ -210,15 +292,39 @@ class LineSimulation:
             settle_time, maximum=5.0, label="Пауза перед инспекцией",
         )
         review = self._normalise_pause(
-            review_time, maximum=30.0, label="Пауза после инспекции",
+            review_time, maximum=5.0, label="Пауза после инспекции",
         )
         with self._lock:
             if self.state not in ("IDLE", "STOPPED") or self.jog_busy:
                 return False
             self.settle_seconds = settle
             self.review_seconds = review
-        self._publish(self._rest_phase())
+        self._persist_line_settings()
+        self._publish("IDLE")
         return True
+
+    def _restore_line_settings(self, path: str) -> None:
+        saved = load_saved_line_settings(path)
+        speed = saved.get("conveyor_speed")
+        if type(speed) is int and CONVEYOR_SPEED_MIN <= speed <= CONVEYOR_SPEED_MAX:
+            self.conveyor_speed = speed
+        settle = saved.get("settle_time")
+        if _is_saved_pause(settle, 5.0):
+            self.settle_seconds = round(float(settle), 2)
+        review = saved.get("review_time")
+        if _is_saved_pause(review, 5.0):
+            self.review_seconds = round(float(review), 2)
+
+    def _persist_line_settings(self) -> None:
+        if not self.settings_path:
+            return
+        with self._lock:
+            snapshot = {
+                "conveyor_speed": self.conveyor_speed,
+                "settle_time": self.settle_seconds,
+                "review_time": self.review_seconds,
+            }
+        save_line_settings(snapshot, self.settings_path)
 
     @staticmethod
     def _normalise_pause(value: float, *, maximum: float, label: str) -> float:
@@ -284,6 +390,44 @@ class LineSimulation:
         self._publish("JOG_STOPPED")
         return True
 
+    def jog_step(self, direction: str) -> bool:
+        if direction not in ("+", "-"):
+            return False
+        with self._lock:
+            if (
+                not self.jog_active
+                or self.jog_busy
+                or self.state not in JOG_ALLOWED_STATES
+                or self.selected_role is not None
+            ):
+                return False
+            delta = 48 if direction == "+" else -48
+            self.conveyor_position = max(
+                0, min(self.conveyor_max, self.conveyor_position + delta)
+            )
+            self.last_distributor_action = (
+                "JOG STEP RIGHT" if direction == "+" else "JOG STEP LEFT"
+            )
+            animate = self.thread.is_alive() and self.STEP_SECONDS > 0
+            if animate:
+                self.jog_busy = True
+        if animate:
+            self._publish("JOG_STEP")
+
+            def _finish_step() -> None:
+                with self._lock:
+                    if not self.jog_busy:
+                        return
+                    self.jog_busy = False
+                self._publish("JOG_STOPPED")
+
+            timer = threading.Timer(0.28, _finish_step)
+            timer.daemon = True
+            timer.start()
+        else:
+            self._publish("JOG_STOPPED")
+        return True
+
     def selected_analysis(self, role: str) -> bool:
         with self._lock:
             if self.state not in ("IDLE", "STOPPED") or role not in CAMERA_ORDER:
@@ -296,37 +440,6 @@ class LineSimulation:
         with self._lock:
             self.selected_role = None
         self._publish("IDLE")
-        return True
-
-    def distributor_diagnostic(self, command: str) -> bool:
-        with self._lock:
-            if self.state not in ("IDLE", "STOPPED"):
-                return False
-            # Ручная проверка двигает только свою заслонку: кнопки верхнего
-            # распределителя управляют DIST1, кнопки нижнего — только DIST2.
-            if command == "DIST1_HOME":
-                self.dist1_position = 0
-                self.dist1_state = "GOOD"
-                self.last_distributor_action = "DIAGNOSTIC DIST1 -> GOOD"
-            elif command == "DIST1_OPEN":
-                self.dist1_position = 340
-                self.dist1_state = "TO_DIST2"
-                self.last_distributor_action = "DIAGNOSTIC DIST1 -> DIST2"
-            elif command == "DIST2_BAD":
-                moved = self.dist2_position != 0
-                self.dist2_position = 0
-                if moved:
-                    self.dist2_state = "READY"
-                self.last_distributor_action = "DIAGNOSTIC DIST2 -> BAD"
-            elif command == "DIST2_CLEANUP":
-                moved = self.dist2_position != 340
-                self.dist2_position = 340
-                if moved:
-                    self.dist2_state = "READY"
-                self.last_distributor_action = "DIAGNOSTIC DIST2 -> CLEANUP"
-            else:
-                return False
-        self._publish("DISTRIBUTOR_DIAGNOSTIC")
         return True
 
     def camera_diagnostic(self) -> bool:
@@ -342,7 +455,6 @@ class LineSimulation:
         with self._lock:
             if self.state not in ("RUNNING", "PAUSED", "STOPPING"):
                 return False
-            self._pause_requested = False
             self.state = "STOPPING"
             self._wake.set()
         self._publish("STOPPING")
@@ -352,53 +464,17 @@ class LineSimulation:
         with self._lock:
             if self.state != "RUNNING":
                 return False
-            if self._pause_requested:
-                return True
-            self._pause_requested = True
-        self._publish("PAUSE_REQUESTED")
+            self.state = "PAUSED"
+        self._publish("PAUSED")
         return True
 
     def resume(self) -> bool:
         with self._lock:
             if self.state != "PAUSED":
                 return False
-            if self.jog_busy:
-                return False
-            self._pause_requested = False
-            self.jog_active = False
-            self.jog_busy = False
             self.state = "RUNNING"
             self._wake.set()
         return True
-
-    def _apply_pause_barrier(self) -> bool:
-        """Пауза после остановки ленты и до захвата кадров.
-
-        Возвращает False, если симуляцию закрыли; True — можно продолжать
-        инспекцию (RUNNING) или дренаж (STOPPING).
-        """
-        with self._lock:
-            if self.state == "RUNNING" and self._pause_requested:
-                self._pause_requested = False
-                self.state = "PAUSED"
-                # Как ProductionCycle._enter_pause_frame: пауза сразу
-                # открывает ручной ход, не дожидаясь следующего poll UI.
-                self.jog_active = True
-                self.jog_busy = False
-                entered = True
-            else:
-                entered = False
-        if entered:
-            self._publish("PAUSED")
-        while True:
-            if self._stop.is_set():
-                return False
-            with self._lock:
-                current = self.state
-            if current != "PAUSED":
-                return current in ("RUNNING", "STOPPING")
-            self._wake.wait(0.05)
-            self._wake.clear()
 
     def close(self) -> bool:
         self._stop.set()
@@ -421,15 +497,15 @@ class LineSimulation:
         for part in self.parts:
             result.append({"id": part.id, "position": part.position, "category": part.category,
                            "dropping": False})
-        # The output body remains logically at +3 while it visibly reaches
-        # the distributor. This mirrors the production status contract.
+        # The output body remains logically at +7 while it visibly reaches
+        # +8. This mirrors the production status contract used by the UI.
         if self.egress:
-            result.append({"id": self.egress.id, "position": 3, "category": self.egress.category,
+            result.append({"id": self.egress.id, "position": 7, "category": self.egress.category,
                            "dropping": True})
         return result
 
     def _finalize_archive_batch(self) -> None:
-        """Apply the real archive shutdown policy after graceful line drain."""
+        """Explicitly compress an archive; normal belt STOP never calls this."""
         if self.archive_compressed:
             return
         archive = self.server.archive
@@ -441,42 +517,54 @@ class LineSimulation:
     def _run_camera_stages(self) -> bool:
         """Run the visible production chain in the same order as hardware.
 
-        The single INSPECT stage (+0) runs CAPTURE → MODELS → PRESENCE →
-        GEOMETRY → DECISION → RECORD, matching
-        ``ProductionCycle._inspect_occupied_stages``.
+        Each occupied stage runs CAPTURE → MODELS → GEOMETRY → DECISION →
+        RECORD before the next stage starts. INPUT finishes before
+        SPIDER/TOP, matching ``ProductionCycle._inspect_occupied_stages``.
         """
-        part = next((item for item in self.parts if item.position == 0), None)
-        if part is None:
+        batches: list[tuple[SimPart, tuple[str, ...]]] = []
+        input_part = next((part for part in self.parts if part.position == 0), None)
+        control = next(
+            (part for part in self.parts if part.position == 4 and not part.inspected),
+            None,
+        )
+        if input_part is not None:
+            batches.append((input_part, self.INPUT_STAGES))
+        if control is not None:
+            batches.append((control, self.CONTROL_STAGES))
+        if not batches:
             return True
-        roles = self.INSPECT_STAGES
 
         captured_roles: list[str] = []
-        for role in roles:
-            captured_roles.append(role)
-            self._publish("CAPTURE", [role])
+        for _part, roles in batches:
+            for role in roles:
+                captured_roles.append(role)
+                self._publish("CAPTURE", [role])
+                if self._stop.wait(self.CAMERA_STAGE_SECONDS):
+                    return False
+                with self._lock:
+                    if self.state not in ("RUNNING", "STOPPING"):
+                        return False
+
+        for part, roles in batches:
+            prefix = "INPUT" if roles == self.INPUT_STAGES else "SPIDER"
+            self._publish(f"{prefix}_MODELS", list(roles))
+            if self._stop.wait(self.CAMERA_STAGE_SECONDS):
+                return False
+            self._publish(f"{prefix}_GEOMETRY", list(roles))
             if self._stop.wait(self.CAMERA_STAGE_SECONDS):
                 return False
             with self._lock:
-                if self.state not in ("RUNNING", "STOPPING"):
-                    return False
-
-        self._publish("INSPECT_MODELS", list(roles))
-        if self._stop.wait(self.CAMERA_STAGE_SECONDS):
-            return False
-        self._publish("INSPECT_PRESENCE", list(roles))
-        if self._stop.wait(self.CAMERA_STAGE_SECONDS):
-            return False
-        self._publish("INSPECT_GEOMETRY", list(roles))
-        if self._stop.wait(self.CAMERA_STAGE_SECONDS):
-            return False
-        with self._lock:
-            self._inspect_part(part)
-        self._publish("INSPECT_DECISION", list(roles))
-        if self._stop.wait(self.CAMERA_STAGE_SECONDS):
-            return False
-        self._publish("INSPECT_RESULT_RECORDED", list(roles))
-        if self._stop.wait(self.CAMERA_STAGE_SECONDS):
-            return False
+                if roles == self.CONTROL_STAGES:
+                    self._inspect_part(part)
+            self._publish(f"{prefix}_DECISION", list(roles))
+            if self._stop.wait(self.CAMERA_STAGE_SECONDS):
+                return False
+            self._publish(
+                f"{prefix}_RESULT_RECORDED",
+                list(roles),
+            )
+            if self._stop.wait(self.CAMERA_STAGE_SECONDS):
+                return False
 
         self._publish("ANALYSIS_REVIEW", captured_roles)
         if self._stop.wait(self.review_seconds):
@@ -487,7 +575,7 @@ class LineSimulation:
         return True
 
     def _prepare_distributor(self) -> None:
-        part = next((item for item in self.parts if item.position == 3), None)
+        part = next((item for item in self.parts if item.position == 7), None)
         category = (part.category if part else "GOOD") or "GOOD"
         self.last_distributor_action = f"ROUTE {category}"
         self.dist1_state = "MOVING_TO_GOOD" if category == "GOOD" else "MOVING_TO_DIST2"
@@ -508,16 +596,22 @@ class LineSimulation:
         if category in ("BAD", "CLEANUP"):
             self.dist2_state = "READY"
 
-    def _virtual_overlay_data(self, roles: list[str], line_parts: list[dict]) -> tuple[dict, list[SimRule]]:
+    def _virtual_overlay_data(
+        self,
+        roles: list[str],
+        line_parts: list[dict],
+        belt_offset: int = 0,
+    ) -> tuple[dict, list[SimRule]]:
         """Supply valid RAW detections and RULES drawings to the real renderers."""
         category = next((item.get("category") for item in line_parts if item.get("category")), "")
         triggered = category in ("BAD", "CLEANUP")
         raw = {}
         drawings = []
+        shift = (belt_offset * 2) % 732 if belt_offset else 0
         for index, role in enumerate(roles or CAMERA_ORDER):
-            x = 232 + (index % 4) * 29
+            x = 168 + ((64 + (index % 4) * 29 + shift) % 732)
             bbox = [x, 345, x + 280, 525]
-            raw[role] = [{"class": "bottom_glass" if category == "CLEANUP" else "windows", "bbox": bbox}]
+            raw[role] = [{"class": "glass" if category == "CLEANUP" else "case", "bbox": bbox}]
             drawings.append({
                 "role": role,
                 "type": "rule_bbox",
@@ -534,22 +628,20 @@ class LineSimulation:
             active_roles = list(inspection_roles or ())
             if not active_roles:
                 if any(part.position == 0 for part in self.parts):
-                    active_roles = list(self.INSPECT_STAGES)
+                    active_roles = list(self.INPUT_STAGES)
+                elif any(part.position == 4 for part in self.parts):
+                    active_roles = list(self.CONTROL_STAGES)
             inspection_static = phase in {
                 "INITIAL_INSPECTION", "CAPTURE", "ANALYSIS", "PUBLISH", "ANALYSIS_REVIEW",
-                "INSPECT_MODELS", "INSPECT_PRESENCE", "INSPECT_GEOMETRY",
-                "INSPECT_DECISION", "INSPECT_RESULT_RECORDED",
+                "INPUT_MODELS", "INPUT_GEOMETRY", "INPUT_DECISION",
+                "INPUT_RESULT_RECORDED", "SPIDER_MODELS", "SPIDER_GEOMETRY",
+                "SPIDER_DECISION", "SPIDER_RESULT_RECORDED",
             }
             capture_roles = active_roles if phase in {
-                "CAPTURE", "ANALYSIS_REVIEW", "INSPECT_MODELS",
-                "INSPECT_PRESENCE", "INSPECT_GEOMETRY", "INSPECT_DECISION",
-                "INSPECT_RESULT_RECORDED",
+                "CAPTURE", "ANALYSIS_REVIEW", "INPUT_MODELS", "INPUT_GEOMETRY",
+                "INPUT_DECISION", "INPUT_RESULT_RECORDED", "SPIDER_MODELS",
+                "SPIDER_GEOMETRY", "SPIDER_DECISION", "SPIDER_RESULT_RECORDED",
             } else []
-            speed_allowed = (
-                state in ("IDLE", "STOPPED")
-                and not self.jog_busy
-                and self.selected_role is None
-            )
             status = {
                 "state": state,
                 "exit_requested": False,
@@ -562,62 +654,104 @@ class LineSimulation:
                 "cleanup": self.counts["cleanup"],
                 "empty": self.empty_count,
                 "dist1_state": self.dist1_state,
-                "dist1_position": self.dist1_position, "dist1_max": 340,
-                "dist2_state": self.dist2_state, "dist2_position": self.dist2_position, "dist2_max": 340,
+                "dist1_position": self.dist1_position,
+                "dist1_max": 340,
+                "dist2_state": self.dist2_state,
+                "dist2_position": self.dist2_position,
+                "dist2_max": 340,
                 "dist2_target": "CLEANUP" if self.dist2_position else "BAD",
                 "last_distributor_action": self.last_distributor_action,
+                # Production start is available while JOG is open: issuing
+                # start closes JOG and transfers control to the cycle.
+                "controls": {
+                    "start": state in ("IDLE", "STOPPED") and self.selected_role is None,
+                    "stop": state in ("RUNNING", "PAUSED"),
+                    "pause": state == "RUNNING",
+                    "resume": state == "PAUSED",
+                    "exit": True,
+                    "jog_hold": (
+                        self.jog_active
+                        and state in JOG_ALLOWED_STATES
+                        and self.selected_role is None
+                    ),
+                    "selected_model_analysis": (
+                        state in ("IDLE", "STOPPED")
+                        and self.selected_role is None
+                    ),
+                    "selected_model_release": self.selected_role is not None,
+                    "camera_diagnostic": (
+                        state in ("IDLE", "STOPPED")
+                        and self.selected_role is None
+                    ),
+                    "vision_rule_diagnostic": (
+                        state in ("IDLE", "STOPPED")
+                        and self.selected_role is None
+                    ),
+                },
                 "conveyor_speed": self.conveyor_speed,
                 "conveyor_speed_percent": round(
-                    self.conveyor_speed / 20000 * 100,
+                    self.conveyor_speed / CONVEYOR_SPEED_MAX * 100,
                 ),
-                "conveyor_speed_min": 5000,
-                "conveyor_speed_max": 20000,
-                "speed_allowed": speed_allowed,
+                "conveyor_speed_min": CONVEYOR_SPEED_MIN,
+                "conveyor_speed_max": CONVEYOR_SPEED_MAX,
+                "speed_allowed": state in ("IDLE", "STOPPED") and not self.jog_busy,
                 "inspection_timings": {
                     "settle_time": round(self.settle_seconds, 2),
                     "review_time": round(self.review_seconds, 2),
                     "settle_max": 5.0,
-                    "review_max": 30.0,
+                    "review_max": 5.0,
                 },
-                "timings_allowed": speed_allowed,
-                # Production start is available while JOG is open: issuing
-                # start closes JOG and transfers control to the cycle.
-                "controls": {"start": state in ("IDLE", "STOPPED") and self.selected_role is None,
-                             "stop": state in ("RUNNING", "PAUSED"), "pause": state == "RUNNING",
-                             "resume": state == "PAUSED", "exit": True,
-                             "jog_hold": self.jog_active and state in JOG_ALLOWED_STATES and self.selected_role is None,
-                             "selected_model_analysis": state in ("IDLE", "STOPPED") and self.selected_role is None,
-                             "selected_model_release": self.selected_role is not None,
-                             "distributor_diagnostic": state in ("IDLE", "STOPPED") and self.selected_role is None,
-                             "camera_diagnostic": state in ("IDLE", "STOPPED") and self.selected_role is None,
-                             "vision_rule_diagnostic": state in ("IDLE", "STOPPED") and self.selected_role is None},
-                "process": {"phase": phase,
-                            "label": PROCESS_LABELS.get(phase, phase.replace("_", " ")),
-                            "step": self.step,
-                            "part_id": self.egress.id if self.egress else None,
-                            "capture_roles": capture_roles,
-                            "inspection_roles": active_roles,
-                            "conveyor": {"speed": self.conveyor_speed,
-                                         "position": self.conveyor_position,
-                                         "max": self.conveyor_max}},
-                "selected_analysis": {"active": self.selected_role is not None, "role": self.selected_role},
+                "timings_allowed": (
+                    state in ("IDLE", "STOPPED") and not self.jog_busy
+                ),
+                "process": {
+                    "phase": phase,
+                    "label": PROCESS_LABELS.get(phase, phase.replace("_", " ")),
+                    "step": self.step,
+                    "part_id": self.egress.id if self.egress else None,
+                    "capture_roles": capture_roles,
+                    "inspection_roles": active_roles,
+                    "conveyor": {
+                        "speed": self.conveyor_speed,
+                        "position": self.conveyor_position,
+                        "max": self.conveyor_max,
+                    },
+                },
+                "selected_analysis": {
+                    "active": self.selected_role is not None,
+                    "role": self.selected_role,
+                },
                 "diagnostic_allowed": state in ("IDLE", "STOPPED") and self.selected_role is None,
                 "diagnostic_busy": False,
-                "live": {"running": True,
-                         "static": self.selected_role is not None or inspection_static,
-                         "streaming": self.selected_role is None and not inspection_static,
-                         "static_roles": [self.selected_role] if self.selected_role else (active_roles if inspection_static else []),
-                         "all_roles_static": False, "fps": 25},
-                "jog": {"active": self.jog_active, "busy": self.jog_busy, "can_enter": state in JOG_ALLOWED_STATES,
-                        "live_fps": 25},
+                "live": {
+                    "running": True,
+                    "static": self.selected_role is not None or inspection_static,
+                    "streaming": self.selected_role is None and not inspection_static,
+                    "static_roles": (
+                        [self.selected_role]
+                        if self.selected_role
+                        else (active_roles if inspection_static else [])
+                    ),
+                    "all_roles_static": False,
+                    "fps": 25,
+                },
+                "jog": {
+                    "active": self.jog_active,
+                    "busy": self.jog_busy,
+                    "can_enter": state in JOG_ALLOWED_STATES,
+                    "live_fps": 25,
+                },
             }
+            conveyor_pos = self.conveyor_position
             recent = list(self.recent)
         # Publish fresh virtual camera frames on every production state change.
         # The regular UI therefore exercises its real frame versioning, RAW/
         # RULES source switching and thumbnail refresh paths.
-        vision_results, rule_results = self._virtual_overlay_data(active_roles, line_parts)
+        vision_results, rule_results = self._virtual_overlay_data(
+            active_roles, line_parts, conveyor_pos,
+        )
         self.server.update(
-            frames=demo_frames(self.step, phase, line_parts),
+            frames=demo_frames(self.step, phase, line_parts, belt_offset=conveyor_pos),
             vision_results=vision_results,
             rule_results=rule_results,
             line_status=status,
@@ -633,8 +767,8 @@ class LineSimulation:
         part.inspected = True
         part.defects = {
             "GOOD": [],
-            "BAD": ["СИМУЛИРОВАННАЯ РАЗНОВЫСОТНОСТЬ ОКОН"],
-            "CLEANUP": ["СИМУЛИРОВАННОЕ СТЕКЛО НА ДНЕ"],
+            "BAD": ["СИМУЛИРОВАННЫЙ ДЕФЕКТ ГЕОМЕТРИИ"],
+            "CLEANUP": ["СИМУЛИРОВАННОЕ СТЕКЛО"],
         }[category]
         archive = self.server.archive
         if archive is not None:
@@ -673,25 +807,22 @@ class LineSimulation:
                 self._wake.clear()
                 continue
             if current == "STOPPING" and not self.parts and self.egress is None:
-                self._finalize_archive_batch()
                 with self._lock:
                     self.state = "STOPPED"
                 self._publish("STOPPED")
                 continue
 
             if self._await_initial_inspection:
-                # The first body is already under the cameras. Seed that
-                # cell and inspect it without ROUTE_PREPARE or movement.
+                # The first body is already under INPUT. Seed that tray and
+                # inspect it without ROUTE_PREPARE or horizontal movement.
                 with self._lock:
                     self._await_initial_inspection = False
                     arriving = self._new_part() if self.state == "RUNNING" else None
                     if arriving is not None:
                         self.parts.insert(0, arriving)
-                self._publish("INITIAL_INSPECTION", list(self.INSPECT_STAGES))
+                self._publish("INITIAL_INSPECTION", list(self.INPUT_STAGES))
                 if self._stop.wait(self.POST_STOP_SECONDS):
                     break
-                if not self._apply_pause_barrier():
-                    continue
                 if not self._run_camera_stages():
                     continue
                 continue
@@ -712,7 +843,7 @@ class LineSimulation:
             with self._lock:
                 if self.state not in ("RUNNING", "STOPPING"):
                     continue
-                self.egress = next((p for p in self.parts if p.position == 3), None)
+                self.egress = next((p for p in self.parts if p.position == 7), None)
                 self.parts = [p for p in self.parts if p is not self.egress]
                 for part in self.parts:
                     part.position += 1
@@ -723,20 +854,17 @@ class LineSimulation:
             with self._lock:
                 if self.state not in ("RUNNING", "STOPPING"):
                     continue
-                self._finish_egress()          # falling from +4 starts now
+                self._finish_egress()          # falling from +8 starts now
                 # A requested stop drains the existing queue without adding
                 # another body at +0.
                 arriving = self._new_part() if self.state == "RUNNING" else None
                 if arriving is not None:
                     self.parts.insert(0, arriving)
             self._publish("SETTLE")
-            # New body falls into +0 and the output body passes the
-            # distributor at +4 while the conveyor is stopped. Only after
-            # that can capture own cameras.
+            # New body falls into +0 and the output body falls from +8 while
+            # the conveyor is stopped. Only after that can capture own cameras.
             if self._stop.wait(self.POST_STOP_SECONDS):
                 break
-            if not self._apply_pause_barrier():
-                continue
             if not self._run_camera_stages():
                 continue
 
@@ -774,32 +902,53 @@ FRAME_WIDTH = 1280
 FRAME_HEIGHT = 720
 
 
-def demo_frames(step: int = 0, phase: str = "IDLE", line_parts: list[dict] | None = None) -> dict:
+def demo_frames(
+    step: int = 0,
+    phase: str = "IDLE",
+    line_parts: list[dict] | None = None,
+    belt_offset: int = 0,
+) -> dict:
     """Generate changing camera feeds rather than static placeholder images."""
     frames = {}
     line_parts = line_parts or []
-    moving_x = 168 + (step % 7) * 122
+    moving_x = 168 + (((step % 7) * 122 + belt_offset * 2) % 732)
     for index, role in enumerate(CAMERA_ORDER):
         frame = np.zeros((FRAME_HEIGHT, FRAME_WIDTH, 3), dtype=np.uint8)
         frame[:] = (20 + index * 3, 27 + index * 2, 33 + index * 2)
-        cv2.putText(frame, "UI SIMULATION · VIRTUAL CAMERA", (67, 81), cv2.FONT_HERSHEY_SIMPLEX, 1.0, (105, 205, 170), 3)
-        cv2.putText(frame, role, (67, 135), cv2.FONT_HERSHEY_SIMPLEX, 1.0, (205, 214, 224), 3)
-        cv2.putText(frame, f"STEP {step:04d} · {phase}", (67, 183), cv2.FONT_HERSHEY_SIMPLEX, 0.75, (142, 165, 185), 2)
+        cv2.putText(
+            frame, "UI SIMULATION · VIRTUAL CAMERA", (67, 81),
+            cv2.FONT_HERSHEY_SIMPLEX, 1.0, (105, 205, 170), 3,
+        )
+        cv2.putText(
+            frame, role, (67, 135), cv2.FONT_HERSHEY_SIMPLEX, 1.0,
+            (205, 214, 224), 3,
+        )
+        cv2.putText(
+            frame, f"STEP {step:04d} · {phase}", (67, 183),
+            cv2.FONT_HERSHEY_SIMPLEX, 0.75, (142, 165, 185), 2,
+        )
         cv2.rectangle(frame, (67, 232), (1213, 630), (72, 94, 110), 3)
         # A moving virtual case lets the preview strip and main viewport show
         # actual image updates during every conveyor step.
         category = next((p.get("category") for p in line_parts if p.get("category")), "")
-        color = {"GOOD": (80, 205, 105), "BAD": (85, 85, 225), "CLEANUP": (70, 190, 230)}.get(category, (110, 125, 135))
+        color = {
+            "GOOD": (80, 205, 105),
+            "BAD": (85, 85, 225),
+            "CLEANUP": (70, 190, 230),
+        }.get(category, (110, 125, 135))
         x = moving_x + (index % 3) * 19
         cv2.rectangle(frame, (x, 368), (x + 264, 510), color, -1)
         cv2.rectangle(frame, (x, 368), (x + 264, 510), (220, 230, 235), 3)
-        cv2.putText(frame, "VIRTUAL PART", (x + 29, 447), cv2.FONT_HERSHEY_SIMPLEX, 0.7, (15, 20, 24), 2)
+        cv2.putText(
+            frame, "VIRTUAL PART", (x + 29, 447), cv2.FONT_HERSHEY_SIMPLEX,
+            0.7, (15, 20, 24), 2,
+        )
         frames[role] = frame
     return frames
 
 
 def main() -> None:
-    parser = argparse.ArgumentParser(description="Hardware-free Conveyor Three UI simulator")
+    parser = argparse.ArgumentParser(description="Hardware-free Conveyor Seven UI simulator")
     parser.add_argument("--host", default="0.0.0.0", help="Bind host (0.0.0.0 for Arena preview)")
     parser.add_argument("--port", default=8000, type=int)
     args = parser.parse_args()
@@ -808,7 +957,10 @@ def main() -> None:
     # The real archive implementation writes only into ignored sandbox data.
     # Its settings dialog and validation therefore behave exactly as in the app.
     server.archive = PartArchive(root_folder="archive/ui_simulation")
-    simulation = LineSimulation(server)
+    server.configure_operator_store(server.archive.root_folder)
+    simulation = LineSimulation(server, settings_path=LINE_SETTINGS_PATH)
+    server.can_switch_operator = simulation.can_switch_operator
+    server.on_operator_changed = simulation.on_operator_changed
     server.on_start = simulation.start
     server.on_stop = simulation.stop
     server.on_pause = simulation.pause
@@ -821,7 +973,7 @@ def main() -> None:
     server.on_jog_hold_start = simulation.jog_hold_start
     server.on_jog_hold_heartbeat = simulation.jog_hold_heartbeat
     server.on_jog_hold_release = simulation.jog_hold_release
-    server.on_distributor_diagnostic = simulation.distributor_diagnostic
+    server.on_jog_step = simulation.jog_step
     server.on_camera_diagnostic = simulation.camera_diagnostic
     server.on_vision_rule_diagnostic = simulation.vision_rule_diagnostic
     server.on_selected_model_analysis = simulation.selected_analysis
@@ -843,6 +995,7 @@ def main() -> None:
     print(f"[SIMULATION] Open http://{args.host}:{args.port}; press ПУСК to begin")
 
     stopping = threading.Event()
+
     def stop_signal(*_args):
         stopping.set()
         simulation.close()

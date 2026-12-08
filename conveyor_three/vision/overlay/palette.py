@@ -32,6 +32,7 @@ CLASS_COLORS = {
     "output_glass":     (100, 0,   0),
     "omission-long":    (0,   255, 255),
     "omission-short":   (255, 255, 0),
+    "black-spot":       (200,   0, 200),
     "shells":           (255, 255, 0),
     "objects":          (0,   100, 255),
     "pin":              (80,   100, 255),
@@ -55,6 +56,9 @@ COLOR_WINDOW       = CLASS_COLORS["window"]
 COLOR_WINDOW_SINKS = CLASS_COLORS["window_sinks"]
 COLOR_BOTTOM_GLASS = CLASS_COLORS["bottom_glass"]
 COLOR_WELDING      = CLASS_COLORS["welding"]
+COLOR_BLACK_SPOT     = CLASS_COLORS["black-spot"]
+COLOR_OMISSION_LONG  = CLASS_COLORS["omission-long"]
+COLOR_OMISSION_SHORT = CLASS_COLORS["omission-short"]
 
 # —— Общий стиль отрисовки в обоих режимах: единая толщина линий
 #    и единая прозрачность заливок (включая брак) ——

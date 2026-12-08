@@ -165,7 +165,7 @@
             previewGeneration += 1;
         } else if (status === 'SAVED') {
             elements.currentRole.textContent = 'КОНФИГУРАЦИЯ ГОТОВА';
-            elements.stepCounter.textContent = '7 / 7';
+            elements.stepCounter.textContent = '3 / 3';
             setPreviewPlaceholder(
                 'CAMERA_MAPPING.JSON СОХРАНЁН',
                 'Переход к основному приложению',

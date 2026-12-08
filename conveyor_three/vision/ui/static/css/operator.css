@@ -1,0 +1,351 @@
+/* operator.css — вход оператора по ФИО и индикация в правой панели */
+
+/* Статус оператора находится в правой панели над полем ID новой партии. */
+.right-panel-operator {
+    flex: 0 0 auto;
+    display: flex;
+    align-items: center;
+    width: 100%;
+    min-width: 0;
+}
+
+/* При выбранной партии плашка становится первым блоком правой колонки. */
+#stats-panel.has-selected-batch > #operator-status-group {
+    order: -1;
+}
+
+/* Мягкая полноширинная плашка: имя центрировано, иконка — в своей ячейке. */
+.operator-chip {
+    position: relative;
+    display: flex;
+    flex: 1 1 auto;
+    align-items: center;
+    width: 100%;
+    min-width: 0;
+    height: 44px;
+    padding: 4px 8px;
+    background: var(--panel-raised);
+    border: 1px solid var(--border-strong);
+    border-radius: 7px;
+    color: var(--text);
+    box-shadow: inset 0 1px 0 rgba(255, 255, 255, 0.035);
+    transition: border-color 150ms var(--ease), background-color 150ms var(--ease), box-shadow 150ms var(--ease);
+}
+
+.operator-chip-name {
+    display: block;
+    flex: 1 1 auto;
+    width: 100%;
+    min-width: 0;
+    max-width: none;
+    padding: 0 42px;
+    color: var(--text);
+    font-family: var(--font-ui);
+    font-size: 12px;
+    font-weight: 700;
+    letter-spacing: 0.2px;
+    text-align: center;
+    overflow: hidden;
+    text-overflow: ellipsis;
+    white-space: nowrap;
+}
+
+.operator-chip-name.is-empty {
+    color: var(--warn);
+}
+
+/* Чип сам является целью для смены оператора: отдельной кнопки больше нет. */
+.operator-chip.is-interactive {
+    cursor: pointer;
+}
+
+.operator-chip.is-interactive:hover {
+    border-color: var(--accent);
+    background: var(--panel-hover);
+}
+
+.operator-chip.is-interactive:hover .operator-chip-icon {
+    border-color: var(--accent);
+    background: var(--bg-2);
+}
+
+/* У открытой партии рамка скрывается, но размер строки не меняется. */
+.operator-chip.has-open-batch,
+.operator-chip.is-interactive.has-open-batch:hover {
+    border-color: transparent;
+}
+
+.operator-chip.is-interactive:focus-visible {
+    outline: none;
+    box-shadow: 0 0 0 2px var(--accent);
+}
+
+.operator-chip-icon {
+    position: absolute;
+    top: 50%;
+    left: 6px;
+    width: 30px;
+    height: 30px;
+    flex: 0 0 30px;
+    padding: 6px;
+    color: var(--accent);
+    background: var(--bg-1);
+    border: 1px solid var(--border);
+    border-radius: 7px;
+    fill: none;
+    stroke: currentColor;
+    stroke-width: 1.5;
+    stroke-linecap: round;
+    stroke-linejoin: round;
+    transform: translateY(-50%);
+    transition: border-color 150ms var(--ease), background-color 150ms var(--ease);
+}
+
+@media (max-width: 1180px) {
+    .operator-chip {
+        height: 42px;
+    }
+
+    .operator-chip-name {
+        padding-inline: 36px;
+        font-size: 11px;
+    }
+
+    .operator-chip-icon {
+        left: 5px;
+        width: 28px;
+        height: 28px;
+        padding: 5px;
+    }
+}
+
+/* ─── Модальное окно входа / смены оператора ─────────────────────── */
+
+.operator-modal {
+    position: fixed;
+    inset: 0;
+    z-index: 900;
+    display: flex;
+    align-items: center;
+    justify-content: center;
+}
+
+.operator-modal.is-hidden {
+    display: none !important;
+}
+
+.operator-modal-backdrop {
+    position: absolute;
+    inset: 0;
+    background: rgba(10, 14, 18, 0.88);
+}
+
+.operator-dialog {
+    position: relative;
+    width: min(540px, 92vw);
+    max-height: 88vh;
+    display: flex;
+    flex-direction: column;
+    background: var(--bg-1);
+    border: 1px solid var(--border-strong);
+    border-radius: var(--radius-lg);
+    box-shadow: 0 22px 60px rgba(0, 0, 0, 0.65);
+    overflow: hidden;
+}
+
+.operator-head {
+    display: flex;
+    align-items: flex-start;
+    justify-content: space-between;
+    gap: 12px;
+    padding: 16px 20px 14px;
+    border-bottom: 1px solid var(--border);
+}
+
+.operator-modal.is-switch-mode .operator-head {
+    align-items: center;
+}
+
+.operator-head-titles {
+    display: flex;
+    flex-direction: column;
+    gap: 4px;
+    min-width: 0;
+}
+
+.operator-title {
+    color: var(--accent);
+    font: 700 14px var(--font-ui);
+    letter-spacing: 1.2px;
+    text-transform: uppercase;
+    overflow: hidden;
+    text-overflow: ellipsis;
+    white-space: nowrap;
+}
+
+.operator-subtitle {
+    color: var(--text-dim);
+    font: 500 12px var(--font-ui);
+    line-height: 1.35;
+    overflow-wrap: anywhere;
+}
+
+.operator-close-btn {
+    flex: 0 0 auto;
+    --btn-color: var(--text-dim);
+    --btn-invert: var(--bad);
+    --btn-focus: var(--bad);
+}
+
+.operator-cross-icon {
+    display: block;
+    width: 14px;
+    height: 14px;
+    fill: none;
+    stroke: currentColor;
+    stroke-width: 1.7;
+    stroke-linecap: round;
+    pointer-events: none;
+}
+
+.operator-body {
+    display: flex;
+    flex-direction: column;
+    gap: 14px;
+    padding: 18px 20px;
+    overflow-y: auto;
+}
+
+.operator-field {
+    display: flex;
+    flex-direction: column;
+    gap: 6px;
+    min-width: 0;
+}
+
+.operator-label {
+    color: var(--text-dim);
+    font: 700 10px var(--font-ui);
+    letter-spacing: 0.7px;
+    text-transform: uppercase;
+}
+
+.operator-input {
+    width: 100%;
+    height: 40px;
+    padding: 0 12px;
+    background: var(--bg-0);
+    border: 1px solid var(--border-strong);
+    border-radius: var(--radius-sm);
+    color: var(--text);
+    font: 600 14px var(--font-ui);
+    user-select: text;
+    -webkit-user-select: text;
+    transition: border-color var(--t-fast) var(--ease);
+}
+
+.operator-input::placeholder {
+    color: var(--text-muted);
+    font-weight: 400;
+}
+
+.operator-input:focus {
+    outline: none;
+    border-color: var(--accent);
+}
+
+/* ─── Список ранее сохранённых пользователей ─────────────────────── */
+
+.operator-saved-section {
+    display: flex;
+    flex-direction: column;
+    gap: 6px;
+    min-width: 0;
+}
+
+.operator-saved-header {
+    color: var(--text-muted);
+    font: 700 9.5px var(--font-ui);
+    letter-spacing: 0.7px;
+    text-transform: uppercase;
+}
+
+.operator-saved-list {
+    display: flex;
+    flex-direction: column;
+    gap: 5px;
+    max-height: 196px;
+    overflow-y: auto;
+}
+
+.operator-saved-list::-webkit-scrollbar {
+    width: 5px;
+}
+
+.operator-saved-list::-webkit-scrollbar-thumb {
+    background: var(--border-strong);
+    border-radius: 3px;
+}
+
+.operator-saved-item {
+    display: flex;
+    align-items: center;
+    gap: 6px;
+    min-width: 0;
+}
+
+.operator-saved-pick {
+    flex: 1 1 auto;
+    justify-content: flex-start;
+    min-width: 0;
+    height: 34px;
+    padding: 0 12px;
+    text-transform: none;
+    letter-spacing: 0.2px;
+    font-size: 12.5px;
+    font-weight: 600;
+}
+
+.operator-saved-pick span {
+    overflow: hidden;
+    text-overflow: ellipsis;
+    white-space: nowrap;
+}
+
+.operator-saved-pick.is-selected {
+    --btn-color: var(--ok);
+    --btn-border: var(--ok);
+    --btn-invert: var(--ok);
+    --btn-focus: var(--ok);
+}
+
+.operator-saved-remove {
+    flex: 0 0 auto;
+    width: 34px;
+    height: 34px;
+    --btn-color: var(--text-dim);
+    --btn-border: var(--border-strong);
+    --btn-invert: var(--bad);
+    --btn-focus: var(--bad);
+}
+
+.operator-error {
+    padding: 8px 12px;
+    background: var(--bad-bg);
+    border: 1px solid rgba(201, 118, 118, 0.35);
+    border-radius: var(--radius-sm);
+    color: var(--bad);
+    font: 600 11.5px var(--font-ui);
+    overflow-wrap: anywhere;
+}
+
+.operator-actions {
+    display: flex;
+    align-items: center;
+    justify-content: flex-end;
+    gap: 8px;
+}
+
+#operator-exit-btn {
+    margin-right: auto;
+}
