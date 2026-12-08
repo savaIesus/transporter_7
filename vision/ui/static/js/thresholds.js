@@ -6,7 +6,7 @@ const THRESHOLD_EDITABLE_STATES = ['IDLE', 'STOPPED'];
 
 let thresholdsData = null;
 let thresholdsBusy = false;
-let thresholdsSaveBusy = false;
+let thresholdsAutoSaveBusy = false;
 let thresholdsBodyKey = null;
 let thresholdsDirty = false;
 let thresholdsCardIndex = 0;
@@ -15,10 +15,12 @@ let thresholdsCardIndex = 0;
 let _threshDragState = null;
 let _threshFetchSeq = 0;
 
-function thresholdsPanelVisible() {
-    // Пороги настраиваются только в JOG. Во время анализа выбранного
-    // стоп-кадра они уже применены к показанному результату, поэтому
-    // панель скрыта, чтобы исключить изменение задним числом.
+function thresholdsEditableBase() {
+    // Пороги редактируются только в JOG на остановленной линии. Во время
+    // анализа выбранного стоп-кадра они уже применены к показанному
+    // результату — редактирование блокируется, чтобы исключить изменение
+    // задним числом. Сама панель видна всегда: правая колонка больше не
+    // прячет блоки ни в каком состоянии.
     const jogMode = !!(state.jogActive || state.jogTogglePending);
     return (
         !state.splashActive
@@ -34,12 +36,10 @@ function thresholdsPanelVisible() {
 
 function thresholdsEditableNow() {
     return (
-        thresholdsPanelVisible()
+        thresholdsEditableBase()
         && !state.controlPending
         && !state.startPending
         && !state.jogBusy
-        && !state.distributorDiagnosticPending
-        && !state.distributorDiagnosticBackendBusy
         && !state.selectedAnalysisPending
     );
 }
@@ -69,11 +69,8 @@ async function fetchThresholds(role) {
 }
 
 function updateThresholdsPanel(force) {
-    if (!thresholdsPanelVisible()) {
-        if (els.thresholdsPanel) els.thresholdsPanel.classList.add('is-hidden');
-        return;
-    }
-    if (els.thresholdsPanel) els.thresholdsPanel.classList.remove('is-hidden');
+    // Панель не скрывается ни в каком состоянии линии — блокируется
+    // только редактирование (is-locked + disabled поля).
     thresholdsSyncScroll();
 
     if (!thresholdsData || thresholdsData.role !== state.currentCamera) {
@@ -81,7 +78,14 @@ function updateThresholdsPanel(force) {
         thresholdsData = null;
         thresholdsBodyKey = null;
         setThresholdsStatus('', '');
-        fetchThresholds(state.currentCamera);
+        // Без связи с backend не долбим его запросами: панель остаётся
+        // видимой, данные подтянутся, когда связь вернётся.
+        // Под сплэшем данные тоже подтягиваем: основной интерфейс должен
+        // открыться уже с готовыми строками порогов, а не догружать их.
+        if (!state.offline && !state.serverExitRequested
+            && (state.bootDone || !state.splashActive)) {
+            fetchThresholds(state.currentCamera);
+        }
         return;
     }
     if (force && !thresholdsDirty && !thresholdsBusy) {
@@ -93,6 +97,8 @@ function updateThresholdsPanel(force) {
 
 function renderThresholdsPanel() {
     if (!thresholdsData) return;
+    state.thresholdsRendered = true;
+    if (typeof checkUiReady === 'function') checkUiReady();
     const editable = thresholdsEditableNow() && thresholdsData.editable !== false;
     if (els.thresholdsPanel) els.thresholdsPanel.classList.toggle('is-locked', !editable);
     const key = `${thresholdsData.role}|${thresholdsData.revision}`;
@@ -107,8 +113,7 @@ function renderThresholdsPanel() {
         thresholdsBodyKey = key;
         renderThresholdsBody();
     }
-    setThresholdInputsEditable(editable);
-    updateThresholdsActions();
+    setThresholdInputsEditable(editable && !thresholdsAutoSaveBusy);
 }
 
 function buildThresholdItem(param) {
@@ -122,13 +127,14 @@ function buildThresholdItem(param) {
     // усечённую подпись можно было прочитать целиком; технический ключ —
     // только дополнение для тех, кому он нужен.
     const fullName = param.label || param.key;
-    const tooltip = [
+    // Браузерных title-подсказок больше нет: полный текст остаётся
+    // доступным скринридеру через aria-label.
+    const accessibleName = [
         fullName,
         description,
         param.key && param.key !== fullName ? `Технический ключ: ${param.key}` : '',
-    ].filter(Boolean).join('\n\n');
-    span.title = tooltip;
-    span.setAttribute('aria-label', `${param.label || param.key}. ${tooltip}`);
+    ].filter(Boolean).join('. ');
+    span.setAttribute('aria-label', accessibleName);
     item.appendChild(span);
     const input = document.createElement('input');
     input.type = 'number';
@@ -139,10 +145,17 @@ function buildThresholdItem(param) {
     if (typeof param.max === 'number') input.max = param.max;
     input.dataset.readonly = param.readonly === true ? 'true' : 'false';
     if (param.readonly === true) input.disabled = true;
-    input.title = tooltip;
     input.setAttribute('aria-label', param.label || param.key);
+    input.setAttribute('inputmode', 'decimal');
     input.value = param.value;
     item.appendChild(input);
+    // Клик по названию или пустой области строки переводит фокус сразу
+    // в поле ввода: редактируется значение, а не весь блок.
+    item.addEventListener('click', event => {
+        if (event.target === input || input.disabled) return;
+        input.focus();
+        try { input.select(); } catch (_) { /* number: selection unsupported */ }
+    });
     return item;
 }
 
@@ -196,7 +209,7 @@ function renderThresholdsBody() {
         tab.dataset.rule = group.rule || '';
         tab.setAttribute('role', 'tab');
         tab.setAttribute('aria-selected', 'false');
-        tab.title = group.label || group.rule;
+        tab.setAttribute('aria-label', group.label || group.rule);
         const tabLabel = document.createElement('span');
         tabLabel.className = 'thresholds-tab-label';
         tabLabel.textContent = group.label || group.rule;
@@ -208,7 +221,7 @@ function renderThresholdsBody() {
         });
         tabs.appendChild(tab);
     });
-    const THRESHOLDS_TAB_PAD = 16;
+    const THRESHOLDS_TAB_PAD = 20;
     const hoverCapable = !window.matchMedia || window.matchMedia('(hover: hover)').matches;
     tabs.addEventListener('pointerover', event => {
         if (!hoverCapable) return;
@@ -216,8 +229,12 @@ function renderThresholdsBody() {
         if (!tab) return;
         const label = tab.querySelector('.thresholds-tab-label');
         const textWidth = label ? label.scrollWidth : 0;
+        const targetBasis = (textWidth + THRESHOLDS_TAB_PAD) + 'px';
+        // Событие всплывает от потомков: не перезаписываем ту же цель,
+        // иначе переход постоянно перезапускается и выглядит дёрганым.
+        if (tab.style.flexBasis === targetBasis) return;
         tab.classList.add('is-title-expanded');
-        tab.style.flexBasis = (textWidth + THRESHOLDS_TAB_PAD) + 'px';
+        tab.style.flexBasis = targetBasis;
     });
     tabs.addEventListener('pointerout', event => {
         if (!hoverCapable) return;
@@ -230,6 +247,15 @@ function renderThresholdsBody() {
         tab.classList.remove('is-title-expanded');
         tab.style.flexBasis = '';
     });
+    // Курсор может покинуть ленту рывком и не дать pointerout на вкладке —
+    // тогда заголовок остался бы раскрытым. Закрываем их одним проходом.
+    tabs.addEventListener('pointerleave', () => {
+        tabs.querySelectorAll('.thresholds-tab.is-title-expanded').forEach(tab => {
+            if (tab.classList.contains('is-active')) return;
+            tab.classList.remove('is-title-expanded');
+            tab.style.flexBasis = '';
+        });
+    });
     scroll.appendChild(tabs);
 
     const cards = document.createElement('div');
@@ -239,12 +265,6 @@ function renderThresholdsBody() {
         card.className = 'thresholds-card';
         card.dataset.rule = group.rule || '';
         card.dataset.index = String(index);
-        // Полное название правила видно в открытой карточке, а не только
-        // в усечённой вкладке сверху.
-        const cardTitle = document.createElement('div');
-        cardTitle.className = 'thresholds-card-title';
-        cardTitle.textContent = group.label || group.rule;
-        card.appendChild(cardTitle);
         const cardBody = document.createElement('div');
         cardBody.className = 'thresholds-card-body';
         const rows = document.createElement('div');
@@ -254,7 +274,6 @@ function renderThresholdsBody() {
         const track = document.createElement('div');
         track.className = 'thresholds-scroll-track thresholds-card-scroll-track';
         track.setAttribute('aria-label', 'Прокрутка карточки правил');
-        track.title = 'Прокрутка карточки правил';
         track.tabIndex = 0;
         const thumb = document.createElement('div');
         thumb.className = 'thresholds-scroll-thumb';
@@ -265,12 +284,6 @@ function renderThresholdsBody() {
     });
     scroll.append(cards);
     body.appendChild(scroll);
-
-    const syncTabHints = () => {
-        [...tabs.querySelectorAll('.thresholds-tab')].forEach((tab, index) => {
-            tab.title = rules[index].label || rules[index].rule;
-        });
-    };
 
     const updateCardVisibility = () => {
         const total = rules.length;
@@ -295,7 +308,6 @@ function renderThresholdsBody() {
                 tab.style.flexBasis = '';
             }
         });
-        syncTabHints();
         thresholdsSyncScroll();
         thresholdsScrollActiveTabIntoView();
         requestAnimationFrame(() => { thresholdsSyncScroll(); thresholdsScrollActiveTabIntoView(); });
@@ -394,85 +406,87 @@ function thresholdsScrollActiveTabIntoView() {
     else if (right > tabs.scrollLeft + tabs.clientWidth) tabs.scrollLeft = right - tabs.clientWidth;
 }
 
-function collectThresholdValues() {
-    const values = {};
-    if (els.thresholdsBody) {
-        els.thresholdsBody.querySelectorAll('input.thresholds-input').forEach(input => {
-            const raw = String(input.value).trim();
-            if (raw === '') return;
-            const number = Number(raw);
-            if (Number.isNaN(number)) return;
-            values[input.dataset.key] = number;
-        });
-    }
-    return values;
+function restoreThresholdInput(input, message) {
+    const previous = thresholdsData && thresholdsData.values
+        ? thresholdsData.values[input.dataset.key]
+        : undefined;
+    if (previous !== undefined) input.value = String(previous);
+    thresholdsDirty = false;
+    setThresholdsStatus(message || '', message ? 'error' : '');
 }
 
-function hasChangedThresholds() {
-    if (!thresholdsData || !thresholdsData.values) return false;
-    if (els.thresholdsBody) {
-        const hasEmpty = [...els.thresholdsBody.querySelectorAll('input.thresholds-input')].some(input => String(input.value).trim() === '');
-        if (hasEmpty) return true;
+async function autoSaveThreshold(input) {
+    if (!thresholdsData || !input || thresholdsAutoSaveBusy) return;
+    if (!thresholdsEditableNow()) {
+        restoreThresholdInput(input, '');
+        return;
     }
-    const current = collectThresholdValues();
-    return Object.entries(current).some(([key, value]) => thresholdsData.values[key] !== value);
-}
 
-function updateThresholdsActions() {
-    if (!els.thresholdsSave || !els.thresholdsReset) return;
-    const editable = thresholdsEditableNow() && !!thresholdsData && thresholdsData.editable !== false;
-    const changed = thresholdsDirty || hasChangedThresholds();
-    els.thresholdsReset.disabled = !editable || thresholdsSaveBusy;
-    els.thresholdsSave.disabled = !editable || thresholdsSaveBusy || !changed;
-}
-
-async function saveThresholds() {
-    if (!thresholdsEditableNow() || thresholdsSaveBusy || !thresholdsData) return;
-    if (els.thresholdsBody) {
-        const hasEmpty = [...els.thresholdsBody.querySelectorAll('input.thresholds-input')].some(input => String(input.value).trim() === '');
-        if (hasEmpty) { setThresholdsStatus('Заполните все поля', 'error'); return; }
+    const key = input.dataset.key;
+    const raw = String(input.value).trim();
+    const previous = Number(thresholdsData.values[key]);
+    const value = raw === '' ? NaN : Number(raw);
+    if (
+        raw === ''
+        || !Number.isFinite(value)
+        || !input.checkValidity()
+    ) {
+        restoreThresholdInput(input, 'Некорректное значение — восстановлено прежнее');
+        return;
     }
-    const values = collectThresholdValues();
-    if (!Object.keys(values).length) return;
-    thresholdsSaveBusy = true;
-    updateThresholdsActions();
+    if (value === previous) {
+        input.value = String(previous);
+        thresholdsDirty = false;
+        setThresholdsStatus('', '');
+        return;
+    }
+
+    thresholdsAutoSaveBusy = true;
+    setThresholdInputsEditable(false);
     setThresholdsStatus('Сохранение...', '');
     try {
-        const result = await apiPostJson('/api/thresholds', {role: state.currentCamera, values}, true);
-        if (!result || !result.thresholds) { setThresholdsStatus('Не удалось сохранить пороги', 'error'); return; }
-        thresholdsData = result.thresholds;
-        thresholdsDirty = false;
-        if (typeof result.thresholds.revision === 'number') state.thresholdsRevision = result.thresholds.revision;
-        setThresholdsStatus('Сохранено', '');
-        renderThresholdsPanel();
-    } finally {
-        thresholdsSaveBusy = false;
-        updateThresholdsActions();
-    }
-}
+        const result = await apiPostJson(
+            '/api/thresholds',
+            {role: state.currentCamera, values: {[key]: value}},
+            true,
+        );
+        if (!result || !result.thresholds) {
+            restoreThresholdInput(
+                input, 'Не сохранено — восстановлено прежнее значение',
+            );
+            return;
+        }
 
-async function resetThresholds() {
-    if (!thresholdsEditableNow() || thresholdsSaveBusy) return;
-    setThresholdsStatus('', '');
-    thresholdsDirty = false;
-    thresholdsBodyKey = null;
-    thresholdsData = null;
-    await fetchThresholds(state.currentCamera);
+        thresholdsData = result.thresholds;
+        thresholdsBodyKey = `${thresholdsData.role}|${thresholdsData.revision}`;
+        const savedValue = thresholdsData.values[key];
+        if (savedValue !== undefined) input.value = String(savedValue);
+        thresholdsDirty = false;
+        if (typeof thresholdsData.revision === 'number') {
+            state.thresholdsRevision = thresholdsData.revision;
+        }
+        setThresholdsStatus('Сохранено', '');
+    } finally {
+        thresholdsAutoSaveBusy = false;
+        renderThresholdsPanel();
+    }
 }
 
 function setupThresholdsControls() {
-    if (els.thresholdsSave) els.thresholdsSave.addEventListener('click', saveThresholds);
-    if (els.thresholdsReset) els.thresholdsReset.addEventListener('click', resetThresholds);
     if (els.thresholdsBody) {
-        const markThresholdsChanged = event => {
+        els.thresholdsBody.addEventListener('input', event => {
             if (!event.target.matches('input.thresholds-input')) return;
             thresholdsDirty = true;
-            if (!hasChangedThresholds()) thresholdsDirty = false;
-            updateThresholdsActions();
-        };
-        els.thresholdsBody.addEventListener('input', markThresholdsChanged);
-        els.thresholdsBody.addEventListener('change', markThresholdsChanged);
+            setThresholdsStatus('', '');
+        });
+        els.thresholdsBody.addEventListener('change', event => {
+            if (!event.target.matches('input.thresholds-input')) return;
+            autoSaveThreshold(event.target);
+        });
     }
-    window.addEventListener('resize', () => { thresholdsSyncScroll(); thresholdsScrollActiveTabIntoView(); });
+    window.addEventListener('resize', () => {
+        thresholdsSyncScroll();
+        thresholdsScrollActiveTabIntoView();
+    });
     updateThresholdsPanel();
 }

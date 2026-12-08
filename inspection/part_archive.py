@@ -1,21 +1,19 @@
-"""Архивация результатов инспекции каждой детали.
+"""Архивация результатов инспекции по партиям.
 
-Для детали сохраняются исходные кадры, сырые оверлеи, кадры с разметкой
-правил и ``meta.json``. При завершении партии каталог можно упаковать в
-ZIP Deflate.
+Для каждой детали в едином ``batch.json`` сохраняются метаданные, а кадры
+хранятся отдельно по ролям камер. В открытой партии изображения остаются
+только для последних ``MAX_RETAINED_PARTS`` деталей; данные всех деталей
+остаются в манифесте. При закрытии изображения удаляются, а партия
+упаковывается в ZIP, содержащий только ``batch.json``.
 
 Структура::
 
+    <root>/stats.json                 # накопительная статистика всех партий
     <root>/<date>/<batch>/
-      batch.json
-      stats.json            (на уровень выше, в <root>)
-      GOOD/part_0001/
-      BAD/part_0002/
-      CLEANUP/part_0003/
-        meta.json
-        <ROLE>.jpg          — исходный кадр
-        <ROLE>_raw.jpg      — сырые детекции нейросети (если есть)
-        <ROLE>_debug.jpg    — разметка правил (если есть)
+      batch.json                      # партия и полные метаданные всех деталей
+      GOOD/part_0001/<ROLE>.jpg       # исходный кадр
+      BAD/part_0002/<ROLE>_raw.jpg    # оверлей сырых детекций (если есть)
+      CLEANUP/part_0003/<ROLE>_debug.jpg  # разметка правил (если есть)
 """
 
 import contextlib
@@ -25,18 +23,27 @@ import shutil
 import time
 import zipfile
 from datetime import datetime
+from pathlib import Path
 
 import cv2
 
+from config.operator_store import normalise_operator_fio
+
 
 class PartArchive:
-    """Архиватор деталей: копит кадры по стадиям и пишет их на диск."""
+    """Архиватор деталей: кадры + единый манифест со всеми метаданными.
 
-    # Политика архива фиксирована: всегда сохраняем, максимальное качество
-    # JPEG в принятом диапазоне приложения, при выходе — ZIP с удалением
-    # исходной папки только после проверки CRC.
+    В открытой партии изображения остаются только для последних
+    ``retained_parts`` деталей; запись каждой детали сохраняется в
+    ``batch.json`` до закрытия партии.
+    """
+
+    # Политика архива фиксирована: кадры остаются только для последних
+    # корпусов открытой партии. Метаданные всех деталей записываются
+    # в единственный batch.json, закрытая партия упаковывается без кадров.
     JPEG_QUALITY = 98
-    SCHEMA_VERSION = 2
+    MAX_RETAINED_PARTS = 10
+    SCHEMA_VERSION = 3
     CATEGORY_DIRS = {
         "GOOD": "GOOD",
         "BAD": "BAD",
@@ -53,25 +60,58 @@ class PartArchive:
         self,
         root_folder: str = "archive",
         batch_id: str | None = None,
+        operator: str | None = None,
+        *,
+        create_manifest: bool = False,
+        date_folder: str | None = None,
+        retained_parts: int | None = None,
+        returned: bool = False,
     ):
         self.root_folder = self._normalise_root(root_folder)
+        self.date_folder = date_folder or datetime.now().strftime("%Y-%m-%d")
+
+        limit = self.MAX_RETAINED_PARTS if retained_parts is None else int(retained_parts)
+        if limit < 1:
+            raise ValueError("В партии должен оставаться хотя бы один корпус")
+        self.retained_parts = limit
 
         if batch_id is None:
-            batch_id = datetime.now().strftime("batch_%Y%m%d_%H%M%S")
+            batch_id = self.generate_batch_id(
+                self.root_folder, date_folder=self.date_folder,
+            )
         self.batch_id = self._safe_name(batch_id)
-        self.date_folder = datetime.now().strftime("%Y-%m-%d")
         self.batch_started_at = datetime.now().isoformat(timespec="seconds")
+        self.status = "OPEN"
+        self.keep_open_on_shutdown = False
+        self.operator: str = (
+            normalise_operator_fio(operator)
+            if isinstance(operator, str) and operator.strip()
+            else ""
+        )
+        self.operators = [self.operator] if self.operator else []
+        self.created_by = self.operator
+        # Галочка «партию возвращали»: признак хранится в метаданных партии
+        # (batch.json) и передаётся аналитику вместе с манифестом.
+        self.returned = bool(returned)
 
         # Буфер хранит уже JPEG-encoded bytes по ролям.
         self._buffers: dict[int, dict] = {}
         self._archived: list[dict] = []
         self._batch_parts: list[dict] = []
+        self._parts_by_id: dict[int, dict] = {}
+        self._batch_parts_revision = 0
+        self._operator_stats_cache_key: tuple | None = None
+        self._operator_stats_cache: list[dict] | None = None
         self._batch_stats = {"total": 0, "good": 0, "bad": 0, "cleanup": 0}
+        self.next_part_id = 1
 
         self.stats: dict = self._load_stats()
 
         try:
             os.makedirs(self.root_folder, exist_ok=True)
+            if create_manifest:
+                os.makedirs(self.batch_folder, exist_ok=True)
+                self._save_batch_manifest(status="OPEN")
         except OSError as exc:
             print(f"[ARCHIVE] Папка архива недоступна: {exc}")
 
@@ -124,6 +164,382 @@ class PartArchive:
             self.batch_folder
         )
 
+    @classmethod
+    def generate_batch_id(
+        cls,
+        root_folder: str,
+        *,
+        date_folder: str | None = None,
+    ) -> str:
+        """Create a date-stamped numeric ID without a textual prefix."""
+        root = cls._normalise_root(root_folder)
+        date_value = date_folder or datetime.now().strftime("%Y-%m-%d")
+        date_parts = date_value.split("-")
+        if len(date_parts) != 3 or not all(part.isdigit() for part in date_parts):
+            raise ValueError("Недопустимая дата партии")
+        date_key = "_".join(date_parts)
+        existing_numbers = []
+        for item in cls.list_batches(root):
+            parts = item["batch_id"].split("_")
+            if len(parts) == 4 and parts[1:] == date_parts and parts[0].isdigit():
+                existing_numbers.append(int(parts[0]))
+        number = max(existing_numbers, default=0) + 1
+        while True:
+            batch_id = f"{number:04d}_{date_key}"
+            folder = os.path.join(root, date_value, batch_id)
+            if not os.path.exists(folder) and not os.path.exists(folder + ".zip"):
+                return batch_id
+            number += 1
+
+    @classmethod
+    def list_batches(cls, root_folder: str) -> list[dict]:
+        """Return discoverable unpacked batches and closed ZIP archives."""
+        root = Path(cls._normalise_root(root_folder))
+        batches = []
+        if not root.is_dir():
+            return batches
+        for date_dir in root.iterdir():
+            if not date_dir.is_dir():
+                continue
+            for folder in date_dir.iterdir():
+                manifest_path = folder / "batch.json"
+                if not folder.is_dir() or not manifest_path.is_file():
+                    continue
+                try:
+                    with manifest_path.open(encoding="utf-8") as stream:
+                        manifest = json.load(stream)
+                except (OSError, ValueError):
+                    continue
+                if isinstance(manifest, dict):
+                    batches.append(cls._batch_listing(
+                        manifest, folder.name, str(folder),
+                    ))
+        for zip_path in root.rglob("*.zip"):
+            try:
+                with zipfile.ZipFile(zip_path) as archive:
+                    manifest = json.loads(archive.read("batch.json"))
+            except (OSError, KeyError, ValueError, zipfile.BadZipFile):
+                continue
+            if isinstance(manifest, dict):
+                batches.append(cls._batch_listing(
+                    manifest, zip_path.stem, str(zip_path), zipped=True,
+                ))
+        return sorted(
+            batches, key=lambda item: item.get("updated_at", ""), reverse=True,
+        )
+
+    @staticmethod
+    def operator_breakdown(parts, known_operators=(), fallback_operator=""):
+        """Посчитать, сколько деталей провёл каждый оператор партии.
+
+        ``parts`` — записи деталей (как в манифесте ``batch.json``); у каждой
+        записи берётся ``operator``. Записи без оператора (старые манифесты)
+        приписываются создателю партии ``fallback_operator``. Операторы из
+        ``known_operators`` попадают в отчёт, даже если не провели деталей.
+        Возвращается список словарей ``operator``/``parts``/``good``/``bad``/
+        ``cleanup``, отсортированный по числу деталей (убывание).
+        """
+        totals = {}
+
+        def bucket(name):
+            label = " ".join(str(name or "").split())
+            if not label:
+                label = " ".join(str(fallback_operator or "").split()) or "—"
+            return totals.setdefault(label.casefold(), {
+                "operator": label,
+                "parts": 0,
+                "good": 0,
+                "bad": 0,
+                "cleanup": 0,
+            })
+
+        for name in known_operators:
+            bucket(name)
+        for part in parts or []:
+            entry = bucket((part or {}).get("operator") or fallback_operator)
+            entry["parts"] += 1
+            category = str((part or {}).get("category") or "").lower()
+            if category in ("good", "bad", "cleanup"):
+                entry[category] += 1
+        return sorted(
+            totals.values(),
+            key=lambda entry: (-entry["parts"], entry["operator"]),
+        )
+
+    @classmethod
+    def _batch_listing(cls, manifest, batch_id, path, zipped=False):
+        raw_operator = manifest.get("operator")
+        operator = raw_operator if isinstance(raw_operator, str) else ""
+        raw_creator = manifest.get("created_by")
+        creator = (
+            raw_creator
+            if isinstance(raw_creator, str) and raw_creator
+            else operator
+        )
+        raw_operators = manifest.get("operators")
+        if isinstance(raw_operators, list):
+            operators = [name for name in raw_operators if isinstance(name, str)]
+        else:
+            operators = [operator] if operator else []
+        known = list(operators)
+        if creator:
+            known.append(creator)
+
+        raw_counts = manifest.get("counts")
+        counts = raw_counts if isinstance(raw_counts, dict) else {}
+        normalized_counts = {}
+        for key in ("total", "good", "bad", "cleanup"):
+            try:
+                value = int(counts.get(key, 0) or 0)
+            except (TypeError, ValueError, OverflowError):
+                value = 0
+            normalized_counts[key] = max(0, value)
+
+        raw_parts = manifest.get("parts")
+        parts = (
+            [part for part in raw_parts if isinstance(part, dict)]
+            if isinstance(raw_parts, list)
+            else []
+        )
+        return {
+            "batch_id": str(manifest.get("batch_id") or batch_id),
+            "date": manifest.get("date", ""),
+            "started_at": manifest.get("started_at", ""),
+            "updated_at": manifest.get("updated_at", ""),
+            "status": "CLOSED" if zipped else str(
+                manifest.get("status") or "OPEN"
+            ).upper(),
+            "counts": normalized_counts,
+            "operator": operator,
+            "created_by": creator,
+            "operators": operators,
+            "returned": bool(manifest.get("returned")),
+            "operator_stats": cls.operator_breakdown(
+                parts, known, creator,
+            ),
+            "path": path,
+            "zipped": zipped,
+        }
+
+    @classmethod
+    def resume(cls, root_folder: str, batch_id: str) -> "PartArchive":
+        """Restore an unpacked OPEN batch and continue its part numbering."""
+        safe_id = cls.validate_batch_id(batch_id)
+        root = cls._normalise_root(root_folder)
+        candidates = [
+            Path(root) / date_dir / safe_id
+            for date_dir in os.listdir(root)
+            if os.path.isdir(os.path.join(root, date_dir))
+        ] if os.path.isdir(root) else []
+        folder = next((path for path in candidates if path.is_dir()), None)
+        if folder is None:
+            raise ValueError("Открытая партия не найдена")
+        manifest_path = folder / "batch.json"
+        try:
+            with manifest_path.open(encoding="utf-8") as stream:
+                manifest = json.load(stream)
+        except (OSError, ValueError) as exc:
+            raise ValueError("Не удалось прочитать манифест партии") from exc
+        if not isinstance(manifest, dict):
+            raise ValueError("Не удалось прочитать манифест партии")
+        if str(manifest.get("status", "OPEN")).upper() != "OPEN":
+            raise ValueError("Можно продолжить только открытую партию")
+        obj = cls(
+            root, safe_id, manifest.get("operator"),
+            date_folder=folder.parent.name,
+        )
+        obj.batch_started_at = manifest.get("started_at") or obj.batch_started_at
+        obj.returned = bool(manifest.get("returned"))
+        raw_creator = manifest.get("created_by") or manifest.get("operator")
+        obj.created_by = raw_creator if isinstance(raw_creator, str) else ""
+        raw_operators = manifest.get("operators")
+        obj.operators = (
+            [name for name in raw_operators if isinstance(name, str)]
+            if isinstance(raw_operators, list)
+            else []
+        )
+        if obj.operator and obj.operator not in obj.operators:
+            obj.operators.append(obj.operator)
+        legacy_meta_paths = list(folder.glob("**/part_*/meta.json"))
+        legacy_meta_by_id = {}
+        for meta_path in legacy_meta_paths:
+            try:
+                with meta_path.open(encoding="utf-8") as stream:
+                    legacy_meta = json.load(stream)
+            except (OSError, ValueError):
+                continue
+            if not isinstance(legacy_meta, dict):
+                continue
+            try:
+                part_id = int(
+                    legacy_meta.get("part_id")
+                    or meta_path.parent.name.removeprefix("part_")
+                )
+            except (TypeError, ValueError):
+                continue
+            if part_id < 1:
+                continue
+            legacy_meta_by_id[part_id] = legacy_meta
+
+        # The unified manifest is authoritative for new archives. Older OPEN
+        # batches still have one meta.json per detail, so merge those fields
+        # into their batch.json record before removing the legacy files.
+        manifest_parts = manifest.get("parts")
+        if not isinstance(manifest_parts, list):
+            manifest_parts = []
+        part_records = {}
+        for record in manifest_parts:
+            if not isinstance(record, dict):
+                continue
+            try:
+                part_id = int(record.get("part_id", 0) or 0)
+            except (TypeError, ValueError):
+                continue
+            if part_id < 1:
+                continue
+            merged = dict(legacy_meta_by_id.get(part_id, {}))
+            merged.update(record)
+            part_records[part_id] = merged
+        for part_id, legacy_meta in legacy_meta_by_id.items():
+            part_records.setdefault(part_id, dict(legacy_meta))
+
+        obj._batch_parts = []
+        for part_id, part_meta in sorted(part_records.items()):
+            category = cls.normalise_category(part_meta.get("category", "BAD"))
+            raw_folder = str(part_meta.get("folder") or "")
+            if raw_folder and os.path.isabs(raw_folder):
+                relative = os.path.relpath(raw_folder, folder)
+            else:
+                relative = raw_folder
+            relative = str(relative or "").replace("\\", "/").strip("/")
+            if (
+                not relative or relative == "." or relative == ".."
+                or relative.startswith("../")
+            ):
+                relative = f"{category}/part_{part_id:04d}"
+            part_folder = os.path.abspath(os.path.join(
+                str(folder), *relative.split("/"),
+            ))
+            batch_root = os.path.abspath(folder)
+            try:
+                contained = os.path.commonpath((batch_root, part_folder)) == batch_root
+            except ValueError:
+                contained = False
+            if not contained:
+                relative = f"{category}/part_{part_id:04d}"
+                part_folder = os.path.join(batch_root, *relative.split("/"))
+
+            raw_roles = part_meta.get("roles")
+            roles = (
+                [role for role in raw_roles if isinstance(role, str)]
+                if isinstance(raw_roles, list)
+                else []
+            )
+            metadata = dict(part_meta)
+            metadata.update({
+                "schema_version": cls.SCHEMA_VERSION,
+                "part_id": part_id,
+                "batch_id": safe_id,
+                "date": metadata.get("date") or manifest.get("date", ""),
+                "category": category,
+                "category_label": metadata.get("category_label")
+                or cls.CATEGORY_LABELS[category],
+                "requested_category": metadata.get("requested_category")
+                or category,
+                "decision": metadata.get("decision", ""),
+                "defects": metadata.get("defects") or [],
+                "roles": roles,
+                "folder": part_folder.replace("\\", "/"),
+            })
+            metadata.setdefault("operator", obj.operator)
+            metadata.setdefault("time", "")
+            item = {
+                "part_id": part_id,
+                "category": category,
+                "decision": metadata["decision"],
+                "operator": metadata.get("operator", ""),
+                "folder": part_folder,
+                "relative_folder": relative,
+                "roles": roles,
+                "time": metadata["time"],
+                "meta": metadata,
+            }
+            obj._batch_parts.append(item)
+        obj._batch_parts_revision = len(obj._batch_parts)
+        obj._archived = list(obj._batch_parts)
+        obj._parts_by_id = {
+            item["part_id"]: item for item in obj._archived
+        }
+        # Счётчики партии накопительные: в манифесте они хранятся даже
+        # после удаления изображений старших корпусов по лимиту retention.
+        counts = {"total": 0, "good": 0, "bad": 0, "cleanup": 0}
+        raw_counts = manifest.get("counts")
+        stored_counts = raw_counts if isinstance(raw_counts, dict) else {}
+        for key in counts:
+            value = stored_counts.get(key)
+            if (
+                isinstance(value, int) and not isinstance(value, bool)
+                and value >= 0
+            ):
+                counts[key] = value
+        if counts["total"] <= 0:
+            # Старый манифест без счётчиков: пересчитать из метаданных деталей.
+            for item in obj._batch_parts:
+                counts["total"] += 1
+                counts[item["category"].lower()] += 1
+        obj._batch_stats = counts
+        obj.next_part_id = max(
+            (item["part_id"] for item in obj._batch_parts), default=0,
+        ) + 1
+        obj._prune_retained_parts()
+        obj._save_batch_manifest(status="OPEN")
+        obj._strip_legacy_part_metadata()
+        return obj
+
+    def close_batch(self, sender=None) -> str | None:
+        """Close the manifest, queue non-empty results, and ZIP the batch."""
+        if self._buffers:
+            raise RuntimeError("Дождитесь окончания обработки деталей")
+        if not os.path.isdir(self.batch_folder):
+            self.status = "CLOSED"
+            return None
+        if self._batch_stats["total"] <= 0:
+            shutil.rmtree(self.batch_folder, ignore_errors=True)
+            self.status = "CLOSED"
+            return None
+        self.close_manifest()
+        if sender is not None:
+            sender(self.batch_folder)
+        result = self.compress()
+        if result:
+            self.status = "CLOSED"
+        return result
+
+    def set_operator(self, operator: str) -> str:
+        """Установить ФИО оператора для текущей партии (до начала записи)."""
+        if not self.can_reconfigure():
+            raise RuntimeError(
+                "Оператора можно менять только до начала текущей партии"
+            )
+        cleaned = normalise_operator_fio(operator)
+        self.operator = cleaned
+        self.created_by = cleaned
+        if cleaned and cleaned not in self.operators:
+            self.operators.append(cleaned)
+        return cleaned
+
+    def set_returned(self, returned: bool) -> bool:
+        """Пометить партию возвращённой (галочка «партию возвращали»).
+
+        Признак остаётся в ``batch.json`` открытой партии и уезжает
+        аналитику вместе с манифестом при закрытии.
+        """
+        if str(self.status or "OPEN").upper() != "OPEN":
+            raise RuntimeError("Пометить можно только открытую партию")
+        self.returned = bool(returned)
+        self._save_batch_manifest(status="OPEN")
+        return self.returned
+
     def reconfigure(self, *, root_folder) -> dict:
         """Изменить папку до начала партии и применить её сразу."""
         if not self.can_reconfigure():
@@ -149,7 +565,9 @@ class PartArchive:
             "root_path": self.root_folder,
             "batch_id": self.batch_id,
             "batch_folder": self.batch_folder,
+            "operator": self.operator,
             "batch_stats": dict(self._batch_stats),
+            "retained_parts": self.retained_parts,
             "editable": self.can_reconfigure(),
             "validation": validation,
         }
@@ -184,7 +602,7 @@ class PartArchive:
         step: int,
         extra: dict | None = None,
     ) -> str | None:
-        """Записать все кадры детали и meta.json на диск."""
+        """Записать кадры детали и добавить полные метаданные в batch.json."""
         requested_category = str(category or "").upper()
         stored_category = self.normalise_category(requested_category)
         folder_name = f"part_{part_id:04d}"
@@ -211,6 +629,7 @@ class PartArchive:
             "schema_version": self.SCHEMA_VERSION,
             "part_id": part_id,
             "batch_id": self.batch_id,
+            "operator": self.operator,
             "date": now.strftime("%Y-%m-%d"),
             "time": now.strftime("%H:%M:%S"),
             "timestamp": time.time(),
@@ -226,9 +645,6 @@ class PartArchive:
         if extra:
             meta.update(extra)
 
-        meta_path = os.path.join(folder_path, "meta.json")
-        self._write_json(meta_path, meta)
-
         self._buffers.pop(part_id, None)
         relative_folder = os.path.relpath(
             folder_path, self.batch_folder,
@@ -237,13 +653,18 @@ class PartArchive:
             "part_id": part_id,
             "category": stored_category,
             "decision": decision,
+            "operator": self.operator,
             "folder": folder_path.replace("\\", "/"),
             "relative_folder": relative_folder,
             "roles": roles_saved,
             "time": now.strftime("%H:%M:%S"),
+            "meta": meta,
         }
         self._archived.append(item)
         self._batch_parts.append(dict(item))
+        self._parts_by_id.setdefault(part_id, item)
+        self._batch_parts_revision += 1
+        self.next_part_id = max(self.next_part_id, int(part_id) + 1)
 
         self.stats["total"] = int(self.stats.get("total") or 0) + 1
         category_key = {
@@ -253,6 +674,7 @@ class PartArchive:
         self._batch_stats["total"] += 1
         self._batch_stats[category_key] += 1
         self._save_stats()
+        self._prune_retained_parts()
         self._save_batch_manifest()
 
         print(
@@ -261,11 +683,88 @@ class PartArchive:
         )
         return folder_path
 
+    def _prune_retained_parts(self) -> list[int]:
+        """Удалить изображения корпусов, вышедших из последних ``retained_parts``.
+
+        В открытой партии изображения остаются только для последних деталей.
+        Записи всех деталей сохраняются в едином ``batch.json``.
+
+        Возвращает список ID корпусов, для которых удалены изображения.
+        """
+        ordered = sorted(
+            self._archived, key=lambda item: int(item["part_id"]),
+        )
+        if len(ordered) <= self.retained_parts:
+            return []
+        keep_ids = {int(item["part_id"]) for item in ordered[-self.retained_parts:]}
+        removed = []
+        for item in ordered:
+            part_id = int(item["part_id"])
+            if part_id in keep_ids:
+                continue
+            folder = item.get("folder") or ""
+            if folder:
+                self._remove_images(folder)
+            removed.append(part_id)
+        if removed:
+            print(f"[ARCHIVE] Изображения старых корпусов удалены: {removed}")
+        return removed
+
+    @staticmethod
+    def _remove_images(folder: str) -> int:
+        """Удалить изображения корпуса; метаданные находятся в batch.json.
+
+        Возвращает количество удалённых изображений.
+        """
+        try:
+            with os.scandir(folder) as entries:
+                names = [
+                    entry.name for entry in entries
+                    if entry.is_file(follow_symlinks=False)
+                ]
+        except OSError:
+            return 0
+        removed = 0
+        for name in names:
+            if not name.lower().endswith(
+                (".jpg", ".jpeg", ".png", ".bmp", ".webp"),
+            ):
+                continue
+            with contextlib.suppress(OSError):
+                os.remove(os.path.join(folder, name))
+                removed += 1
+        return removed
+
+    def _strip_batch_images(self) -> int:
+        """Удалить все кадры партии перед упаковкой.
+
+        Все данные о деталях уже записаны в единственный ``batch.json``.
+        Закрытый ZIP будет содержать только этот файл.
+
+        Возвращает количество удалённых изображений.
+        """
+        total = 0
+        folders = 0
+        for root, _dirs, _files in os.walk(self.batch_folder):
+            removed = self._remove_images(root)
+            if removed:
+                folders += 1
+                total += removed
+        if total:
+            print(
+                f"[ARCHIVE] Изображения удалены перед упаковкой: "
+                f"{total} файлов в {folders} папках корпусов"
+            )
+        return total
+
+    def _strip_legacy_part_metadata(self) -> None:
+        """Удалить оставшиеся per-part meta.json после объединения в batch.json."""
+        for meta_path in Path(self.batch_folder).glob("**/part_*/meta.json"):
+            with contextlib.suppress(OSError):
+                meta_path.unlink()
+
     def get_part_info(self, part_id: int) -> dict | None:
-        for item in self._archived:
-            if item["part_id"] == part_id:
-                return item
-        return None
+        return self._parts_by_id.get(part_id)
 
     def get_part_images(self, part_id: int) -> dict:
         info = self.get_part_info(part_id)
@@ -288,6 +787,23 @@ class PartArchive:
         return result
 
     # ---------- статистика и манифест ----------
+
+    def operator_stats(self) -> list:
+        """Вклад каждого оператора в текущую партию (по записям деталей)."""
+        known = tuple(self.operators)
+        if self.created_by:
+            known += (self.created_by,)
+        cache_key = (
+            self._batch_parts_revision,
+            known,
+            self.created_by,
+        )
+        if cache_key != self._operator_stats_cache_key:
+            self._operator_stats_cache = self.operator_breakdown(
+                self._batch_parts, known, self.created_by,
+            )
+            self._operator_stats_cache_key = cache_key
+        return [dict(entry) for entry in self._operator_stats_cache or []]
 
     def _load_stats(self) -> dict:
         stats = {"total": 0, "good": 0, "bad": 0, "cleanup": 0}
@@ -319,14 +835,23 @@ class PartArchive:
             "started_at": self.batch_started_at,
             "updated_at": datetime.now().isoformat(timespec="seconds"),
             "status": status,
+            "operator": self.operator,
+            "created_by": self.created_by,
+            "operators": list(self.operators),
+            "returned": bool(self.returned),
             "root_path": self.root_folder,
             "counts": dict(self._batch_stats),
             "parts": [
                 {
+                    **dict(item.get("meta") or {}),
+                    "schema_version": self.SCHEMA_VERSION,
                     "part_id": item["part_id"],
+                    "batch_id": self.batch_id,
                     "category": item["category"],
                     "decision": item["decision"],
+                    "operator": item.get("operator", ""),
                     "folder": item["relative_folder"],
+                    "roles": list(item.get("roles") or []),
                     "time": item["time"],
                 }
                 for item in self._batch_parts
@@ -350,7 +875,11 @@ class PartArchive:
     # ---------- сжатие ----------
 
     def compress(self) -> str | None:
-        """Упаковать партию в ZIP и удалить папку после проверки CRC."""
+        """Упаковать только ``batch.json`` и удалить папку после проверки CRC.
+
+        Исходная папка остаётся нетронутой до успешной установки ZIP, поэтому
+        сбой упаковки не удаляет кадры открытой партии.
+        """
         batch_folder = self.batch_folder
         if not os.path.isdir(batch_folder):
             return None
@@ -358,18 +887,18 @@ class PartArchive:
             if not any(entries):
                 return None
 
-        self._save_batch_manifest(status="CLOSED")
         zip_path = batch_folder + ".zip"
         temp_zip = zip_path + ".tmp"
         try:
+            # Пишем ZIP только из официального манифеста, а исходную папку
+            # (в том числе изображения последних деталей) не трогаем до тех
+            # пор, пока архив не записан и не прошёл проверку CRC.
+            self._save_batch_manifest(status="CLOSED")
+            manifest_path = os.path.join(batch_folder, "batch.json")
             with zipfile.ZipFile(
                 temp_zip, "w", zipfile.ZIP_DEFLATED, compresslevel=6,
             ) as zf:
-                for root, _dirs, files in os.walk(batch_folder):
-                    for filename in files:
-                        file_path = os.path.join(root, filename)
-                        arcname = os.path.relpath(file_path, batch_folder)
-                        zf.write(file_path, arcname)
+                zf.write(manifest_path, "batch.json")
             with zipfile.ZipFile(temp_zip, "r") as archive:
                 bad = archive.testzip()
                 if bad is not None:
@@ -380,12 +909,20 @@ class PartArchive:
             if os.path.exists(temp_zip):
                 with contextlib.suppress(OSError):
                     os.remove(temp_zip)
+            # Сбой упаковки не должен делать партию невозобновляемой или
+            # удалять сохранённые кадры: оставляем её открытой для повтора.
+            self.status = "OPEN"
+            with contextlib.suppress(Exception):
+                self._save_batch_manifest(status="OPEN")
             return None
 
+        self.status = "CLOSED"
         # Папка удаляется только после полной записи ZIP, проверки CRC и
         # атомарной установки итогового файла.
-        with contextlib.suppress(Exception):
+        try:
             shutil.rmtree(batch_folder)
+        except OSError as exc:
+            print(f"[ARCHIVE] ZIP создан, но папка не удалена: {exc}")
         return zip_path
 
     # ---------- внутреннее ----------
@@ -428,13 +965,29 @@ class PartArchive:
         os.replace(temp_path, path)
 
     @staticmethod
+    def validate_batch_id(name: str) -> str:
+        value = str(name or "").strip()
+        allowed = all(character.isalnum() or character in "._-" for character in value)
+        device_names = {
+            "CON", "PRN", "AUX", "NUL",
+            *(f"COM{index}" for index in range(1, 10)),
+            *(f"LPT{index}" for index in range(1, 10)),
+        }
+        reserved = value.split(".", 1)[0].upper() in device_names
+        if (
+            len(value) > 50 or not value[:1].isalnum() or not allowed
+            or value.endswith(".") or reserved
+        ):
+            raise ValueError(
+                "ID партии: буквы, цифры, точка, дефис или подчёркивание"
+            )
+        return value
+
+    @staticmethod
     def _safe_name(name: str) -> str:
         if not name:
             return "none"
         return (
-            name.replace("/", "_")
-            .replace("\\", "_")
-            .replace(" ", "_")
-            .replace(":", "_")
-            [:50]
+            str(name).replace("/", "_").replace("\\", "_")
+            .replace(" ", "_").replace(":", "_")[:50]
         )

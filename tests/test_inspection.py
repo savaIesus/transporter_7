@@ -1,8 +1,8 @@
-"""Слой инспекции: Inspector, PartArchive, DebugRecorder и карточки отчёта.
+"""Слой инспекции: Inspector, PartArchive и DebugRecorder.
 
 Оборудование и нейросети заменяются дублёрами; кадры — синтетическими
 numpy-массивами. Проверяется полный путь детали: кадры -> модели ->
-правила -> разметка -> архив (meta.json, batch.json, stats, ZIP).
+правила -> разметка -> единый batch.json, кадры, stats и ZIP.
 """
 
 from __future__ import annotations
@@ -11,6 +11,9 @@ import json
 import os
 import tempfile
 import unittest
+import zipfile
+from pathlib import Path
+from unittest import mock
 
 import numpy as np
 
@@ -19,12 +22,6 @@ from inspection.debug_recorder import DebugRecorder
 from inspection.inspector import Inspector
 from inspection.part_archive import PartArchive
 from inspection.result import InspectionResult
-from inspection.run_report import (
-    InspectionReportError,
-    prepare_presence_result,
-    prepare_rule_results,
-    summarize_model_health,
-)
 
 
 def make_frame(width=64, height=48, value=128):
@@ -84,7 +81,6 @@ class InspectorTest(unittest.TestCase):
         })
         self.assertEqual(result.rule_name, "part_presence")
         self.assertTrue(result.details["empty_tray"])
-        self.assertIn("measurement_cards", result.details)
 
     def test_evaluate_presence_present(self):
         inspector, *_ = self.make_inspector()
@@ -98,7 +94,7 @@ class InspectorTest(unittest.TestCase):
         })
         self.assertFalse(result.details["empty_tray"])
 
-    def test_evaluate_rules_returns_prepared(self):
+    def test_evaluate_rules_returns_results(self):
         rule_result = RuleResult("window_geometry", True, details={
             "per_role": {"INPUT_LEFT": {"triggered": True, "found": 0}},
         })
@@ -107,7 +103,7 @@ class InspectorTest(unittest.TestCase):
             {"INPUT_LEFT": []}, roles=("INPUT_LEFT",),
         )
         self.assertEqual(len(results), 1)
-        self.assertIn("role_status", results[0].details)
+        self.assertIs(results[0], rule_result)
 
     def test_evaluate_all_empty_tray_stops_chain(self):
         inspector, *_ = self.make_inspector()
@@ -231,98 +227,6 @@ class InspectorTest(unittest.TestCase):
         })  # не должно бросить исключение
 
 
-class RunReportTest(unittest.TestCase):
-    def test_summarize_model_health_filters_non_dicts(self):
-        rows = summarize_model_health([
-            {"role": "TOP", "model": "m", "ok": False, "elapsed_ms": 5.5,
-             "detections": 1, "error": "x"},
-            "garbage",
-            None,
-        ])
-        self.assertEqual(len(rows), 1)
-        self.assertEqual(rows[0]["elapsed_ms"], 5.5)
-        self.assertFalse(rows[0]["ok"])
-
-    def test_prepare_presence_wrong_rule(self):
-        result = RuleResult("not_presence", False)
-        with self.assertRaisesRegex(InspectionReportError, "неверное правило"):
-            prepare_presence_result(result)
-
-    def test_prepare_presence_missing_empty_tray(self):
-        result = RuleResult("part_presence", False, details={})
-        with self.assertRaisesRegex(InspectionReportError, "empty_tray"):
-            prepare_presence_result(result)
-
-    def test_prepare_rule_results_empty(self):
-        self.assertEqual(prepare_rule_results([]), [])
-
-    def test_prepare_rule_results_duplicate_names(self):
-        with self.assertRaisesRegex(InspectionReportError, "дублируются"):
-            prepare_rule_results([
-                RuleResult("same", False),
-                RuleResult("same", False),
-            ])
-
-    def test_prepare_rule_results_missing_name(self):
-        with self.assertRaisesRegex(InspectionReportError, "без имени"):
-            prepare_rule_results([RuleResult("", False)])
-
-    def test_prepare_rule_results_non_bool_triggered(self):
-        result = RuleResult("a", False)
-        result.triggered = "yes"
-        with self.assertRaisesRegex(InspectionReportError, "не-bool"):
-            prepare_rule_results([result])
-
-    def test_prepare_rule_results_attaches_cards(self):
-        result = RuleResult("window_geometry", True, details={
-            "per_role": {"INPUT_LEFT": {"triggered": True, "found": 3}},
-        })
-        prepared = prepare_rule_results([result])[0]
-        self.assertIn("measurement_cards", prepared.details)
-        self.assertIn("role_status", prepared.details)
-        self.assertEqual(
-            prepared.details["role_status"][0]["status"], "ОТКЛОНЕНИЕ",
-        )
-
-    def test_region_missing_status(self):
-        result = RuleResult("top_platform", True, details={
-            "per_role": {"TOP": {
-                "triggered": True, "reason": "no_valid_platform",
-            }},
-        })
-        prepared = prepare_rule_results([result])[0]
-        self.assertEqual(
-            prepared.details["role_status"][0]["status"],
-            "ОБЛАСТЬ НЕ ПОСТРОЕНА",
-        )
-
-    def test_skipped_status(self):
-        result = RuleResult("top_glass", False, details={
-            "per_role": {"TOP": {
-                "triggered": False, "skipped": True,
-                "reason": "reference_invalid: no_valid_platform",
-            }},
-        })
-        prepared = prepare_rule_results([result])[0]
-        self.assertEqual(
-            prepared.details["role_status"][0]["status"], "НЕТ ИЗМЕРЕНИЯ",
-        )
-
-    def test_presence_status(self):
-        result = RuleResult("part_presence", False, details={
-            "empty_tray": False,
-        })
-        prepared = prepare_presence_result(result)
-        self.assertEqual(
-            prepared.details["role_status"][0]["status"], "КОРПУС",
-        )
-        empty = prepare_presence_result(RuleResult("part_presence", False,
-                                                   details={"empty_tray": True}))
-        self.assertEqual(
-            empty.details["role_status"][0]["status"], "ПУСТО",
-        )
-
-
 class DebugRecorderTest(unittest.TestCase):
     def test_disabled_does_not_save(self):
         recorder = DebugRecorder(folder="/nonexistent", enabled=False)
@@ -366,7 +270,9 @@ class PartArchiveTest(unittest.TestCase):
         kwargs.setdefault("batch_id", "batch_test")
         return PartArchive(**kwargs)
 
-    def store_and_finalize(self, archive, part_id=1, category="GOOD"):
+    def store_and_finalize(
+        self, archive, part_id=1, category="GOOD", extra=None,
+    ):
         archive.store_frames(
             part_id,
             raw_frames={"TOP": make_frame()},
@@ -375,29 +281,42 @@ class PartArchiveTest(unittest.TestCase):
         )
         return archive.finalize(
             part_id, category, decision="none", defects=[], step=3,
+            extra=extra,
         )
 
-    def test_finalize_writes_files(self):
+    def test_finalize_writes_images_and_one_manifest(self):
         archive = self.make_archive()
         folder = self.store_and_finalize(archive)
         self.assertTrue(folder)
-        self.assertTrue(os.path.exists(os.path.join(folder, "meta.json")))
+        self.assertFalse(os.path.exists(os.path.join(folder, "meta.json")))
         self.assertTrue(os.path.exists(os.path.join(folder, "TOP.jpg")))
         self.assertTrue(os.path.exists(os.path.join(folder, "TOP_raw.jpg")))
         self.assertTrue(os.path.exists(os.path.join(folder, "TOP_debug.jpg")))
+        json_files = [
+            path for path in Path(archive.batch_folder).rglob("*.json")
+            if path.is_file()
+        ]
+        self.assertEqual(json_files, [Path(archive.batch_folder) / "batch.json"])
 
-    def test_meta_json_content(self):
+    def test_batch_manifest_contains_full_part_metadata(self):
         archive = self.make_archive()
-        folder = self.store_and_finalize(archive, part_id=7, category="BAD")
-        with open(os.path.join(folder, "meta.json"), encoding="utf-8") as f:
-            meta = json.load(f)
+        self.store_and_finalize(
+            archive, part_id=7, category="BAD",
+            extra={"aborted": True, "abort_reason": "test"},
+        )
+        manifest = self._load_manifest(archive)
+        self.assertEqual(len(manifest["parts"]), 1)
+        meta = manifest["parts"][0]
         self.assertEqual(meta["part_id"], 7)
         self.assertEqual(meta["category"], "BAD")
         self.assertEqual(meta["category_label"], "БРАК")
         self.assertEqual(meta["defects"], [])
         self.assertEqual(meta["step"], 3)
-        self.assertEqual(meta["schema_version"], 2)
+        self.assertEqual(meta["schema_version"], 3)
         self.assertEqual(meta["requested_category"], "BAD")
+        self.assertEqual(meta["batch_id"], "batch_test")
+        self.assertTrue(meta["aborted"])
+        self.assertEqual(meta["abort_reason"], "test")
 
     def test_stats_and_manifest(self):
         archive = self.make_archive()
@@ -413,6 +332,31 @@ class PartArchiveTest(unittest.TestCase):
             manifest = json.load(f)
         self.assertEqual(manifest["status"], "OPEN")
         self.assertEqual(len(manifest["parts"]), 2)
+
+    def test_operator_stats_are_cached_until_parts_or_operators_change(self):
+        archive = self.make_archive(operator="Иванов Иван Иванович")
+        self.store_and_finalize(archive, part_id=1, category="GOOD")
+        breakdown = archive.operator_breakdown
+
+        with mock.patch.object(
+            archive, "operator_breakdown", wraps=breakdown,
+        ) as calculate:
+            first = archive.operator_stats()
+            second = archive.operator_stats()
+            self.assertEqual(first, second)
+            calculate.assert_called_once()
+
+            self.store_and_finalize(archive, part_id=2, category="BAD")
+            archive.operator_stats()
+            self.assertEqual(calculate.call_count, 2)
+
+            archive.operators.append("Петров Пётр Петрович")
+            updated = archive.operator_stats()
+            self.assertEqual(calculate.call_count, 3)
+            self.assertIn(
+                "Петров Пётр Петрович",
+                [entry["operator"] for entry in updated],
+            )
 
     def test_unknown_category_normalised_to_bad(self):
         archive = self.make_archive()
@@ -430,6 +374,123 @@ class PartArchiveTest(unittest.TestCase):
         self.assertEqual(set(images["TOP"]), {"raw", "raw_overlay", "debug"})
         self.assertIsNone(archive.get_part_info(99))
         self.assertEqual(archive.get_part_images(99), {})
+
+    def _part_folders(self, archive):
+        found = []
+        for category in PartArchive.CATEGORY_DIRS.values():
+            category_root = os.path.join(archive.batch_folder, category)
+            if not os.path.isdir(category_root):
+                continue
+            for name in os.listdir(category_root):
+                if name.startswith("part_"):
+                    found.append(os.path.join(category_root, name))
+        return sorted(found)
+
+    def _load_manifest(self, archive):
+        path = os.path.join(archive.batch_folder, "batch.json")
+        with open(path, encoding="utf-8") as f:
+            return json.load(f)
+
+    def test_retention_keeps_only_last_images(self):
+        archive = self.make_archive()
+        for part_id in range(1, 13):
+            self.store_and_finalize(archive, part_id=part_id)
+
+        # Изображения разбиты по деталям, метаданные лежат в одном batch.json.
+        self.assertEqual(len(self._part_folders(archive)), 12)
+        for part_id in (1, 2, 12):
+            info = archive.get_part_info(part_id)
+            self.assertIsNotNone(info)
+            self.assertEqual(info["meta"]["part_id"], part_id)
+            self.assertFalse(os.path.exists(
+                os.path.join(info["folder"], "meta.json"),
+            ))
+
+        # Изображения остаются только для последних десяти деталей.
+        for part_id in (1, 2):
+            self.assertEqual(archive.get_part_images(part_id), {})
+        images = archive.get_part_images(12)
+        self.assertEqual(set(images["TOP"]), {"raw", "raw_overlay", "debug"})
+
+        # Статистика партии и полные метаданные всех деталей не трогаются.
+        self.assertEqual(archive.stats["total"], 12)
+        self.assertEqual(archive._batch_stats["total"], 12)
+        manifest = self._load_manifest(archive)
+        self.assertEqual(
+            [item["part_id"] for item in manifest["parts"]],
+            list(range(1, 13)),
+        )
+        self.assertEqual(manifest["parts"][0]["defects"], [])
+        self.assertEqual(manifest["parts"][0]["step"], 3)
+        self.assertEqual(manifest["counts"]["total"], 12)
+        self.assertEqual(
+            [path.name for path in Path(archive.batch_folder).rglob("*.json")],
+            ["batch.json"],
+        )
+
+    def test_retention_limit_is_configurable(self):
+        archive = self.make_archive(retained_parts=3)
+        for part_id in range(1, 5):
+            self.store_and_finalize(archive, part_id=part_id)
+
+        self.assertEqual(len(self._part_folders(archive)), 4)
+        self.assertIsNotNone(archive.get_part_info(1))
+        self.assertEqual(archive.get_part_images(1), {})
+        self.assertIsNotNone(archive.get_part_info(4))
+        self.assertTrue(os.path.exists(
+            os.path.join(archive.get_part_info(4)["folder"], "TOP.jpg"),
+        ))
+
+    def test_retention_applies_on_resume_and_migrates_legacy_metadata(self):
+        archive = self.make_archive()
+        for part_id in range(1, 13):
+            self.store_and_finalize(archive, part_id=part_id)
+
+        # Имитируем старый OPEN-архив: короткие записи в batch.json и
+        # отдельный meta.json внутри каждой папки детали.
+        manifest = self._load_manifest(archive)
+        legacy_parts = []
+        for item in manifest["parts"]:
+            part_folder = Path(archive.batch_folder) / item["folder"]
+            (part_folder / "meta.json").write_text(
+                json.dumps(item), encoding="utf-8",
+            )
+            legacy_parts.append({
+                key: item[key]
+                for key in (
+                    "part_id", "category", "decision", "operator", "folder", "time",
+                )
+            })
+        manifest["schema_version"] = 2
+        manifest["parts"] = legacy_parts
+        Path(archive.batch_folder, "batch.json").write_text(
+            json.dumps(manifest), encoding="utf-8",
+        )
+
+        resumed = PartArchive.resume(self.root, "batch_test")
+        # Метаданные всех деталей консолидированы, изображения — последних десяти.
+        self.assertEqual(len(self._part_folders(resumed)), 12)
+        for part_id in (1, 2):
+            self.assertIsNotNone(resumed.get_part_info(part_id))
+            self.assertEqual(resumed.get_part_images(part_id), {})
+            self.assertFalse(os.path.exists(os.path.join(
+                resumed.get_part_info(part_id)["folder"], "meta.json",
+            )))
+        self.assertIsNotNone(resumed.get_part_info(12))
+        self.assertTrue(os.path.exists(
+            os.path.join(resumed.get_part_info(12)["folder"], "TOP.jpg"),
+        ))
+        manifest = self._load_manifest(resumed)
+        self.assertEqual(manifest["schema_version"], 3)
+        self.assertEqual(len(manifest["parts"]), 12)
+        self.assertEqual(manifest["parts"][0]["step"], 3)
+        self.assertEqual(
+            [path.name for path in Path(resumed.batch_folder).rglob("*.json")],
+            ["batch.json"],
+        )
+        # Накопительные счётчики партии переносятся из манифеста.
+        self.assertEqual(resumed._batch_stats["total"], 12)
+        self.assertEqual(resumed.next_part_id, 13)
 
     def test_can_reconfigure_root_before_start(self):
         archive = self.make_archive()
@@ -465,18 +526,94 @@ class PartArchiveTest(unittest.TestCase):
         with self.assertRaisesRegex(ValueError, "недоступна"):
             PartArchive.validate_root(blocked)
 
-    def test_compress_creates_zip(self):
+    def test_compress_creates_zip_with_only_batch_metadata(self):
         archive = self.make_archive()
         self.store_and_finalize(archive)
         zip_path = archive.compress()
         self.assertTrue(zip_path)
         self.assertTrue(os.path.exists(zip_path))
         self.assertFalse(os.path.exists(archive.batch_folder))
-        self.assertTrue(zipfile_has(zip_path, "GOOD/part_0001/meta.json"))
+        self.assertEqual(zipfile_members(zip_path), ["batch.json"])
+        with zipfile.ZipFile(zip_path) as zipped:
+            manifest = json.loads(zipped.read("batch.json"))
+        self.assertEqual(len(manifest["parts"]), 1)
+        self.assertEqual(manifest["parts"][0]["part_id"], 1)
+
+    def test_compress_zip_contains_only_manifest_even_with_extra_files(self):
+        archive = self.make_archive()
+        self.store_and_finalize(archive)
+        extra_path = Path(archive.batch_folder) / "unexpected.txt"
+        extra_path.write_text("must not be sent", encoding="utf-8")
+
+        zip_path = archive.compress()
+
+        self.assertTrue(zip_path)
+        self.assertEqual(zipfile_members(zip_path), ["batch.json"])
+        self.assertFalse(os.path.exists(archive.batch_folder))
+
+    def test_compress_failure_preserves_open_batch_and_images(self):
+        archive = self.make_archive()
+        self.store_and_finalize(archive)
+        image_path = Path(archive.get_part_info(1)["folder"]) / "TOP.jpg"
+        zip_path = archive.batch_folder + ".zip"
+        original_replace = os.replace
+
+        def fail_install_zip(source, destination):
+            if os.fspath(destination) == zip_path:
+                raise OSError("simulated disk failure")
+            return original_replace(source, destination)
+
+        with mock.patch(
+            "inspection.part_archive.os.replace",
+            side_effect=fail_install_zip,
+        ):
+            self.assertIsNone(archive.compress())
+
+        self.assertTrue(image_path.is_file())
+        self.assertFalse(os.path.exists(zip_path))
+        manifest = self._load_manifest(archive)
+        self.assertEqual(manifest["status"], "OPEN")
+        resumed = PartArchive.resume(self.root, "batch_test")
+        self.assertIn("TOP", resumed.get_part_images(1))
 
     def test_compress_empty_batch(self):
         archive = self.make_archive()
         self.assertIsNone(archive.compress())
+
+    def test_compress_strips_images(self):
+        archive = self.make_archive()
+        self.store_and_finalize(archive)
+        zip_path = archive.compress()
+        self.assertTrue(zip_path)
+        self.assertEqual(zipfile_members(zip_path), ["batch.json"])
+        for member in (
+            "GOOD/part_0001/meta.json",
+            "GOOD/part_0001/TOP.jpg",
+            "GOOD/part_0001/TOP_raw.jpg",
+            "GOOD/part_0001/TOP_debug.jpg",
+        ):
+            self.assertFalse(zipfile_has(zip_path, member))
+
+    def test_close_batch_strips_images_from_zip(self):
+        archive = self.make_archive()
+        for part_id in range(1, 13):
+            self.store_and_finalize(archive, part_id=part_id)
+        zip_path = archive.close_batch()
+        self.assertTrue(zip_path)
+        # В ZIP остаётся один манифест со всеми 12 деталями, без изображений.
+        self.assertEqual(zipfile_members(zip_path), ["batch.json"])
+        with zipfile.ZipFile(zip_path) as zipped:
+            manifest = json.loads(zipped.read("batch.json"))
+        self.assertEqual(len(manifest["parts"]), 12)
+        self.assertEqual(manifest["counts"]["total"], 12)
+        self.assertEqual(manifest["parts"][0]["defects"], [])
+        self.assertFalse(zipfile_has(zip_path, "GOOD/part_0012/TOP.jpg"))
+        self.assertFalse(zipfile_has(zip_path, "GOOD/part_0001/TOP_debug.jpg"))
+        with open(os.path.join(self.root, "stats.json"),
+                  encoding="utf-8") as f:
+            stats = json.load(f)
+        self.assertEqual(stats["total"], 12)
+        self.assertEqual(stats["good"], 12)
 
     def test_batch_folder_uses_date_and_batch(self):
         archive = self.make_archive(batch_id="партия 1")
@@ -500,9 +637,13 @@ class PartArchiveTest(unittest.TestCase):
 
 
 def zipfile_has(zip_path, member):
-    import zipfile
     with zipfile.ZipFile(zip_path) as archive:
         return member in archive.namelist()
+
+
+def zipfile_members(zip_path):
+    with zipfile.ZipFile(zip_path) as archive:
+        return archive.namelist()
 
 
 if __name__ == "__main__":

@@ -7,10 +7,11 @@
     border: 1px solid var(--border-strong);
     border-radius: var(--radius);
     padding: 10px;
-    /* Правая колонка целиком не прокручивается: все блоки укладываются
-       в высоту экрана. Переменная по размеру зона «Пороги правил»
-       фиксирована и при переполнении строк крутится своим ползунком. */
-    overflow: hidden;
+    /* Блоки рассчитаны на высоту экрана; если содержимое всё же выше
+       (крупные подписи «Параметров линии» на низком окне), колонка
+       прокручивается колесом, а не обрезается. Ползунок скрыт. */
+    overflow-x: hidden;
+    overflow-y: auto;
     display: flex;
     flex-direction: column;
     gap: 7px;
@@ -24,7 +25,6 @@
    скролл правой колонки: кастомный thresholds-scroll-track. */
 .stats-panel .stats-summary,
 .stats-panel .stats-body,
-.stats-panel .distributor-panel,
 
 .stats-panel .jog-panel,
 .stats-panel .thresholds-panel,
@@ -35,7 +35,6 @@
 }
 .stats-panel .stats-summary::-webkit-scrollbar,
 .stats-panel .stats-body::-webkit-scrollbar,
-.stats-panel .distributor-panel::-webkit-scrollbar,
 .stats-panel .jog-panel::-webkit-scrollbar,
 .stats-panel .thresholds-panel::-webkit-scrollbar,
 .stats-panel .thresholds-tabs::-webkit-scrollbar,

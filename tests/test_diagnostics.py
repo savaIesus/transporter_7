@@ -146,12 +146,6 @@ class FakeDistributor:
     def emergency_stop(self):
         pass
 
-    def diagnostic_gate(self, position):
-        self.log.append(("gate", position))
-
-    def diagnostic_route(self, category):
-        self.log.append(("dist_route", category))
-
 
 class FakeJog:
     def __init__(self, busy=False):
@@ -198,7 +192,6 @@ class MakeDiagnosticsTest(unittest.TestCase):
         self.assertEqual(report["status"], "NOT_RUN")
         self.assertEqual(report["cameras"], [])
         self.assertEqual(report["models"], [])
-        self.assertEqual(report["rules"], [])
         self.assertIsNone(report["updated_at"])
 
     def test_custom_values(self):
@@ -206,7 +199,6 @@ class MakeDiagnosticsTest(unittest.TestCase):
             "PASSED", "CAMERAS", "ok",
             cameras=[{"role": "TOP"}],
             models=[{"m": 1}],
-            rules=[{"r": 1}],
             updated_at=123,
             extra_field=5,
         )
@@ -222,39 +214,11 @@ class MakeDiagnosticsTest(unittest.TestCase):
 
 
 class DiagnosticsMixinTest(unittest.TestCase):
-    def test_distributor_diagnostic_gate(self):
-        log = []
-        cycle = make_cycle(log)
-        self.assertTrue(cycle.distributor_diagnostic("DIST1_HOME"))
-        self.assertIn(("gate", "HOME"), log)
-        self.assertEqual(cycle._process["phase"], "DIAGNOSTIC_DONE")
-
-    def test_distributor_diagnostic_open(self):
-        log = []
-        cycle = make_cycle(log)
-        self.assertTrue(cycle.distributor_diagnostic("DIST1_OPEN"))
-        self.assertIn(("gate", "OPEN"), log)
-
-    def test_distributor_diagnostic_routes(self):
-        log = []
-        cycle = make_cycle(log)
-        self.assertTrue(cycle.distributor_diagnostic("DIST2_BAD"))
-        self.assertIn(("dist_route", "BAD"), log)
-        self.assertTrue(cycle.distributor_diagnostic("DIST2_CLEANUP"))
-        self.assertIn(("dist_route", "CLEANUP"), log)
-
-    def test_distributor_diagnostic_unknown(self):
+    def test_manual_distributor_diagnostic_removed(self):
+        # Ручная проверка заслонок из HMI убрана: работоспособность
+        # распределителя проверяется homing'ом при старте системы.
         cycle = make_cycle()
-        with self.assertRaises(ValueError):
-            cycle.distributor_diagnostic("DIST9")
-
-    def test_distributor_diagnostic_busy_lock(self):
-        cycle = make_cycle()
-        cycle._operation_lock.acquire()
-        try:
-            self.assertFalse(cycle.distributor_diagnostic("DIST1_HOME"))
-        finally:
-            cycle._operation_lock.release()
+        self.assertFalse(hasattr(cycle, "distributor_diagnostic"))
 
     def test_diagnostic_check_cameras(self):
         cycle = make_cycle()
@@ -276,7 +240,7 @@ class DiagnosticsMixinTest(unittest.TestCase):
         report = cycle._diagnostics
         self.assertEqual(report["kind"], "VISION_RULES")
         self.assertEqual(report["status"], "PASSED")
-        self.assertGreaterEqual(len(report["rules"]), 1)
+        self.assertGreaterEqual(len(report["models"]), 1)
 
     def test_diagnostic_check_vision_rules_failure(self):
         cycle = make_cycle(inspector=FakeInspector(fail_all=True))
@@ -298,7 +262,7 @@ class DiagnosticsMixinTest(unittest.TestCase):
         cycle = make_cycle()
         self.assertTrue(cycle.diagnostic_analyze_selected_camera("INPUT_LEFT"))
         report = cycle._diagnostics
-        self.assertGreaterEqual(len(report["rules"]), 1)
+        self.assertEqual(report["selected_role"], "INPUT_LEFT")
 
     def test_analyze_unknown_role(self):
         cycle = make_cycle()
@@ -321,27 +285,6 @@ class DiagnosticsMixinTest(unittest.TestCase):
         self.assertTrue(cycle.diagnostic_release_selected_camera())
         self.assertFalse(cycle._selected_analysis_active)
         self.assertEqual(cycle._diagnostics["status"], "NOT_RUN")
-
-    def test_rule_report_row(self):
-        result = RuleResult("top_platform", True, details={
-            "per_role": {"TOP": {"triggered": True, "reason": "no_valid_platform"}},
-        })
-        row = make_cycle()._rule_report_row(result)
-        self.assertEqual(row["name"], "top_platform")
-        self.assertTrue(row["triggered"])
-
-    def test_rule_report_rows_filter_by_role(self):
-        results = [
-            RuleResult("a", False, details={
-                "per_role": {"TOP": {"triggered": False}},
-            }),
-            RuleResult("b", False, details={
-                "per_role": {"INPUT_LEFT": {"triggered": False}},
-            }),
-        ]
-        rows = make_cycle()._rule_report_rows(results, role="TOP")
-        self.assertEqual(len(rows), 1)
-        self.assertEqual(rows[0]["name"], "a")
 
     def test_prestart_not_allowed_with_jog_busy(self):
         cycle = make_cycle(jog=FakeJog(busy=True))

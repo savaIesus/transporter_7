@@ -11,7 +11,7 @@ CONVEYOR_SPEED_MAX = 20000
 SETTLE_TIME_MIN = 0.0
 SETTLE_TIME_MAX = 5.0
 REVIEW_TIME_MIN = 0.0
-REVIEW_TIME_MAX = 30.0
+REVIEW_TIME_MAX = 5.0
 
 # Ползунок скорости показывает проценты от максимальной скорости ленты.
 # 5000 шаг/с — это 25 % от 20000 шаг/с, ниже аппаратный минимум опускаться
@@ -19,12 +19,6 @@ REVIEW_TIME_MAX = 30.0
 CONVEYOR_SPEED_PERCENT_MIN = round(
     CONVEYOR_SPEED_MIN / CONVEYOR_SPEED_MAX * 100,
 )
-
-
-def speed_to_percent(speed: int) -> int:
-    """Шаги/с -> проценты от ``CONVEYOR_SPEED_MAX`` (для HMI)."""
-    percent = round(int(speed) / CONVEYOR_SPEED_MAX * 100)
-    return max(0, min(100, percent))
 
 
 def percent_to_speed(percent: int) -> int:

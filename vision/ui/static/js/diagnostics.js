@@ -1,51 +1,68 @@
-// diagnostics.js — стабилизированный модуль диагностики и анализа кадра
+// diagnostics.js — стабилизированный модуль предстартовой диагностики
+//                    и анализа выбранного кадра
 'use strict';
 
 function disableSelectedAnalysisButton() {
     if (els.analyzeSelectedFrame) els.analyzeSelectedFrame.disabled = true;
 }
 
-function updateDistributorDiagnosticControls(ls) {
-    if (!els.distributorDiagnostics) return;
-    const allowed = ls.diagnostic_allowed === true && (!ls.controls || ls.controls.distributor_diagnostic === true) && !state.offline;
-    state.distributorDiagnosticBackendBusy = ls.diagnostic_busy === true;
-    const busy = state.distributorDiagnosticBackendBusy || state.distributorDiagnosticPending;
-    els.distributorDiagnostics.querySelectorAll('button').forEach(button => {
-        button.disabled = !allowed || busy;
-        button.classList.toggle('pending', busy);
-    });
+const CAMERA_ACTION_ENTER_DURATION_MS = 520;
+const CAMERA_ACTION_LEAVE_DURATION_MS = 480;
+
+function cameraActionAnimationDurationMs(entering) {
+    const reduceMotion = typeof window !== 'undefined'
+        && typeof window.matchMedia === 'function'
+        && window.matchMedia('(prefers-reduced-motion: reduce)').matches;
+    if (reduceMotion) return 1;
+    return entering
+        ? CAMERA_ACTION_ENTER_DURATION_MS
+        : CAMERA_ACTION_LEAVE_DURATION_MS;
 }
 
-function setupDistributorDiagnostics() {
-    if (!els.distributorDiagnostics) return;
-    els.distributorDiagnostics.querySelectorAll('button').forEach(button => {
-        button.addEventListener('click', async () => {
-            if (button.disabled || state.distributorDiagnosticPending) return;
-            const command = button.dataset.distributorCommand;
-            if (!command) return;
-            state.distributorDiagnosticPending = true;
-            startStatusPolling();
-            updateViewModeControls();
-            state.backendControls = {
-                ...state.backendControls,
-                start: false, exit: false, jog_hold: false,
-                distributor_diagnostic: false, camera_diagnostic: false, vision_rule_diagnostic: false,
-            };
-            applyButtonsForState(state.lineState, state.serverExitRequested, state.backendControls);
-            if (els.jogPanel) els.jogPanel.querySelectorAll('.jog-hold-btn').forEach(b => { b.disabled = true; });
-            disableSelectedAnalysisButton();
-            updateDistributorDiagnosticControls({diagnostic_allowed: false, diagnostic_busy: true});
-            try {
-                clearControlError();
-                await apiPost(`/api/distributor/diagnostic/${command}`, true);
-            } finally {
-                state.distributorDiagnosticPending = false;
-                startStatusPolling();
-                updateViewModeControls();
-                requestImmediateStatus();
-            }
-        });
-    });
+function setCameraActionVisibility(button, visible) {
+    if (!button) return;
+    const hidden = button.classList.contains('is-hidden');
+    const entering = button.classList.contains('camera-action-entering');
+    const leaving = button.classList.contains('camera-action-leaving');
+    if (visible && !hidden && !leaving) return;
+    if (!visible && ((hidden && !entering) || leaving)) return;
+
+    if (button._cameraActionTimer !== null && button._cameraActionTimer !== undefined) {
+        clearTimeout(button._cameraActionTimer);
+    }
+    button._cameraActionTimer = null;
+
+    if (visible) {
+        button.classList.remove('is-hidden', 'camera-action-entering', 'camera-action-leaving');
+        button.removeAttribute('aria-hidden');
+        button.removeAttribute('tabindex');
+        void button.offsetWidth;
+        button.classList.add('camera-action-entering');
+        button._cameraActionTimer = setTimeout(() => {
+            button._cameraActionTimer = null;
+            button.classList.remove('camera-action-entering');
+        }, cameraActionAnimationDurationMs(true));
+        return;
+    }
+
+    button.setAttribute('aria-hidden', 'true');
+    button.setAttribute('tabindex', '-1');
+    button.classList.remove('camera-action-entering', 'camera-action-leaving');
+    void button.offsetWidth;
+    button.classList.add('camera-action-leaving');
+    button._cameraActionTimer = setTimeout(() => {
+        button._cameraActionTimer = null;
+        if (!button.classList.contains('camera-action-leaving')) return;
+        button.classList.remove('camera-action-leaving');
+        button.classList.add('is-hidden');
+    }, cameraActionAnimationDurationMs(false));
+}
+
+// Анализ кадра возможен только при выбранной партии в предстартовом
+// состоянии; активный кадр остаётся доступен для возврата к живому потоку.
+function canStartSelectedFrameAnalysis() {
+    return state.batchSelected === true
+        && ['IDLE', 'STOPPED'].includes(state.lineState);
 }
 
 function updateSelectedAnalysisStatus(ls) {
@@ -59,12 +76,10 @@ function updateSelectedAnalysisStatus(ls) {
         updateThresholdsPanel();
     }
 
-    const selectedActive = state.selectedAnalysisActive && JOG_ALLOWED_STATES.includes(state.lineState);
-    if (els.statsSummary) els.statsSummary.classList.toggle('is-collapsed', selectedActive);
-    if (els.distributorDiagnostics) els.distributorDiagnostics.classList.toggle('is-collapsed', selectedActive);
+    // Статистика справа не сворачивается: правая панель статична и ничего
+    // не прячет ни при анализе кадра, ни при переходах состояний.
 
     const live = ls.live || {};
-    state.liveFps = Number(live.fps || (ls.jog || {}).live_fps || 0);
     const staticRoles = Array.isArray(live.static_roles) ? live.static_roles : [];
     const process = ls.process || {};
     const inspectionRoles = Array.isArray(process.inspection_roles) ? process.inspection_roles : [];
@@ -85,12 +100,18 @@ function updateSelectedAnalysisStatus(ls) {
     }
 
     const controls = ls.controls || {};
-    const allowed = state.selectedAnalysisActive ? controls.selected_model_release === true : controls.selected_model_analysis === true;
-    const lineState = state.lineState;
-    const showAnalysis = (lineState === 'IDLE' || lineState === 'STOPPED') || state.selectedAnalysisActive;
-    els.analyzeSelectedFrame.classList.toggle('is-hidden', !showAnalysis);
+    const canStartAnalysis = canStartSelectedFrameAnalysis();
+    const allowed = state.selectedAnalysisActive
+        ? controls.selected_model_release === true
+        : canStartAnalysis && controls.selected_model_analysis === true;
+    const showAnalysis = canStartAnalysis || state.selectedAnalysisActive;
     els.analyzeSelectedFrame.disabled = !allowed || state.selectedAnalysisPending || state.offline || !state.currentCamera;
-    els.analyzeSelectedFrame.textContent = state.selectedAnalysisActive ? 'ВЕРНУТЬ ПОТОК' : 'АНАЛИЗ КАДРА';
+    setCameraActionVisibility(els.analyzeSelectedFrame, showAnalysis);
+    els.analyzeSelectedFrame.setAttribute(
+        'aria-label',
+        state.selectedAnalysisActive ? 'Вернуть поток' : 'Анализ кадра',
+    );
+    els.analyzeSelectedFrame.setAttribute('aria-pressed', state.selectedAnalysisActive ? 'true' : 'false');
     els.analyzeSelectedFrame.classList.toggle('analysis-active', state.selectedAnalysisActive);
 
     if (typeof applyLiveBadge === 'function') applyLiveBadge(state.jogActive);
@@ -103,56 +124,26 @@ function updateSelectedAnalysisStatus(ls) {
     }
 }
 
-// ——— выбранный кадр: pending UI ———
-
-function showPendingSelectedFrameAnalysis() {
-    // Показываем панель анализа кадра, скрываем остальные блоки правой колонки
-    const panel = els.frameAnalysisPanel || document.getElementById('frame-analysis-panel');
-    if (!panel) return;
-    panel.classList.remove('is-collapsed');
-    if (els.statsSummary) els.statsSummary.classList.add('is-collapsed');
-    if (els.distributorDiagnostics) els.distributorDiagnostics.classList.add('is-collapsed');
-
-    // Плейсхолдер в новом анализе — через основной рендер
-    const tbody = document.getElementById('fa-new-tbody');
-    if (tbody) {
-        tbody.replaceChildren();
-        const empty = document.createElement('div');
-        empty.className = 'fa-new-empty';
-        empty.textContent = 'Подготовка анализа кадра…';
-        tbody.appendChild(empty);
-    }
-    const verdictEl = document.getElementById('fa-new-verdict');
-    if (verdictEl) {
-        verdictEl.className = 'fa-new-verdict warn';
-        setIfChanged(verdictEl, 'АНАЛИЗ');
-    }
-    const ctxEl = document.getElementById('fa-new-context');
-    if (ctxEl) setIfChanged(ctxEl, 'Ожидание моделей');
-}
-
 // ——— выбранный кадр: кнопки ———
 
 function setupSelectedFrameAnalysis() {
     if (!els.analyzeSelectedFrame) return;
     els.analyzeSelectedFrame.addEventListener('click', async () => {
         if (els.analyzeSelectedFrame.disabled || state.selectedAnalysisPending) return;
+        if (!state.selectedAnalysisActive && !canStartSelectedFrameAnalysis()) return;
         state.selectedAnalysisPending = true;
-        // Скрываем редактирование порогов сразу: анализируемый стоп-кадр
+        // Блокируем редактирование порогов сразу: анализируемый стоп-кадр
         // должен оставаться привязанным к уже применённым значениям.
         if (typeof updateThresholdsPanel === 'function') updateThresholdsPanel();
-        if (!state.selectedAnalysisActive) showPendingSelectedFrameAnalysis();
         updateViewModeControls();
         els.analyzeSelectedFrame.disabled = true;
         state.backendControls = {
             ...state.backendControls,
-            start: false, jog_hold: false, distributor_diagnostic: false,
+            start: false, jog_hold: false,
             camera_diagnostic: false, vision_rule_diagnostic: false, selected_model_analysis: false,
         };
         applyButtonsForState(state.lineState, state.serverExitRequested, state.backendControls);
-        if (els.distributorDiagnostics) els.distributorDiagnostics.querySelectorAll('button').forEach(b => { b.disabled = true; });
         if (els.jogPanel) {
-            els.jogPanel.classList.add('is-collapsed');
             els.jogPanel.querySelectorAll('.jog-hold-btn').forEach(b => { b.disabled = true; });
         }
         clearControlError();
@@ -175,5 +166,4 @@ function setupSelectedFrameAnalysis() {
 // Совместимость с тестами — минимальный экспорт
 if (typeof window !== 'undefined') {
     window.updateSelectedAnalysisStatus = updateSelectedAnalysisStatus;
-    window.showPendingSelectedFrameAnalysis = showPendingSelectedFrameAnalysis;
 }

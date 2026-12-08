@@ -1,9 +1,9 @@
 {
-    "INPUT_LEFT": 1,
-    "INPUT_RIGHT": 4,
-    "SPIDER_LEFT": 3,
-    "SPIDER_RIGHT": 0,
-    "SPIDER_IN": 2,
-    "SPIDER_OUT": 5,
-    "TOP": 6
+    "INPUT_LEFT": 0,
+    "INPUT_RIGHT": 3,
+    "SPIDER_LEFT": 1,
+    "SPIDER_RIGHT": 4,
+    "SPIDER_IN": 5,
+    "SPIDER_OUT": 6,
+    "TOP": 2
 }

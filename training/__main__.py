@@ -46,8 +46,8 @@ def main(argv=None) -> None:
     )
     parser.add_argument(
         "--conveyor-port",
-        default=os.environ.get("TRAINING_CONVEYOR_PORT"),
-        help="COM-порт контроллера ленты (иначе автопоиск)",
+        default=os.environ.get("TRAINING_CONVEYOR_PORT") or os.environ.get("SERIAL_PORT"),
+        help="предпочтительный COM-порт (TRAINING_CONVEYOR_PORT или SERIAL_PORT)",
     )
     parser.add_argument(
         "--calibration",
@@ -70,36 +70,41 @@ def main(argv=None) -> None:
 
     # Импорт камеры и её открытие происходят только при запуске CLI, поэтому
     # ``import training`` не требует наличия физического оборудования.
-    from vision.camera_manager import CameraManager
+    cameras = None
 
-    cameras = CameraManager(config_file=args.mapping)
-    collector = TrainingCollector(
-        config,
-        frame_source=CollectorCameraSource(cameras),
-        belt=belt,
-    )
-    app = create_app(collector)
-    url = f"http://127.0.0.1:{args.port}/"
-    print("=" * 64)
-    print("Мастер сбора датасета YOLO")
-    print(f"Откройте {url}")
-    print("Линия должна быть остановлена; камеры заняты только этим мастером.")
-    if belt is not None:
-        print("Лента подключена: «ДАЛЕЕ» сдвигает её на шаг между деталями.")
-    else:
-        print("Лента не подключена: детали переключаются без движения конвейера.")
-    print("=" * 64)
-    if args.open_browser:
-        webbrowser.open(url)
     try:
+        from vision.camera_manager import CameraManager
+
+        cameras = CameraManager(config_file=args.mapping)
+        collector = TrainingCollector(
+            config,
+            frame_source=CollectorCameraSource(cameras),
+            belt=belt,
+        )
+        app = create_app(collector)
+        url = f"http://127.0.0.1:{args.port}/"
+        print("=" * 64)
+        print("Мастер сбора датасета YOLO")
+        print(f"Откройте {url}")
+        print("Линия должна быть остановлена; камеры заняты только этим мастером.")
+        if belt is not None:
+            print("Лента подключена: «ДАЛЕЕ» сдвигает её на шаг между деталями.")
+        else:
+            print("Лента не подключена: детали переключаются без движения конвейера.")
+        print("=" * 64)
+        if args.open_browser:
+            webbrowser.open(url)
         uvicorn.run(app, host=args.host, port=args.port, log_level="info")
     finally:
-        cameras.release()
-        if transport is not None:
-            try:
-                transport.close()
-            except Exception as exc:  # noqa: BLE001 — закрытие порта не роняет мастер
-                print(f"[CONVEYOR] Ошибка закрытия порта: {exc}")
+        try:
+            if cameras is not None:
+                cameras.release()
+        finally:
+            if transport is not None:
+                try:
+                    transport.close()
+                except Exception as exc:  # noqa: BLE001 — закрытие порта не роняет мастер
+                    print(f"[CONVEYOR] Ошибка закрытия порта: {exc}")
 
 
 def _create_belt(args):
@@ -113,31 +118,38 @@ def _create_belt(args):
     from training.motion import ConveyorBeltStep
 
     calibration = _load_calibration(args.calibration)
+    baudrate = int(os.environ.get("SERIAL_BAUD", "115200"))
     port, message = find_controller(
-        baudrate=115200,
+        baudrate=baudrate,
         preferred_port=args.conveyor_port,
     )
     print(f"[CONVEYOR] {message}")
     if port is None:
         if args.conveyor == "on":
             raise SystemExit(
-                "Контроллер ленты не найден, а запрошен --conveyor on"
-            )
+                f"Контроллер ленты не найден: {message}. "
+                "Закройте основную программу и проверьте подключение COM-порта. "
+                "Для работы без ленты запустите training.bat --conveyor off."            )
         return None, None
 
-    transport = SerialTransport(port=port, baudrate=115200)
-    conveyor = Conveyor(
-        transport,
-        speed=int(calibration.get("conveyor_speed", 18000)),
-        accel=int(calibration.get("conveyor_accel", 60000)),
-        steps_per_division=int(calibration.get("normal_steps", 9524)),
-        divisions_per_movement=2,
-    )
-    settle = float(calibration.get("settle_time", 0.2))
-    return (
-        ConveyorBeltStep(conveyor, settle_seconds=settle),
-        transport,
-    )
+    transport = SerialTransport(port=port, baudrate=baudrate)
+    try:
+        # Как при запуске production: остановить ленту и оси до настройки.
+        transport.send("G1")
+        transport.send("G25")
+        conveyor = Conveyor(
+            transport,
+            speed=int(calibration.get("conveyor_speed", 18000)),
+            accel=int(calibration.get("conveyor_accel", 60000)),
+            steps_per_division=int(calibration.get("normal_steps", 9524)),
+            divisions_per_movement=2,
+        )
+        settle = float(calibration.get("settle_time", 0.2))
+        belt = ConveyorBeltStep(conveyor, settle_seconds=settle)
+    except BaseException:
+        transport.close()
+        raise
+    return belt, transport
 
 
 def _load_calibration(path: str) -> dict:

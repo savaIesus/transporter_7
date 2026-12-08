@@ -432,20 +432,34 @@ class UIServerTest(unittest.TestCase):
         })
         self.assertEqual(response.status_code, 400)
 
-    def test_api_start_503_without_callback(self):
+    def test_api_start_requires_operator(self):
         self.server.archive = mock.Mock(root_folder="/archive")
+        self.server.on_start = mock.Mock(return_value=True)
+        response = self.client.post("/api/start")
+        self.assertEqual(response.status_code, 409)
+        self.assertIn("ФИО", response.json()["error"])
+        self.server.on_start.assert_not_called()
+
+    def test_api_start_503_without_callback(self):
+        self.server.operator_name = "Иванов И.И."
+        self.server.archive = mock.Mock(root_folder="/archive")
+        self.server.batch_selected = True
         response = self.client.post("/api/start")
         self.assertEqual(response.status_code, 503)
         self.assertFalse(response.json()["ok"])
 
     def test_api_start_callback_false_409(self):
+        self.server.operator_name = "Иванов И.И."
         self.server.archive = mock.Mock(root_folder="/archive")
+        self.server.batch_selected = True
         self.server.on_start = lambda: False
         response = self.client.post("/api/start")
         self.assertEqual(response.status_code, 409)
 
     def test_api_start_callback_exception_500(self):
+        self.server.operator_name = "Иванов И.И."
         self.server.archive = mock.Mock(root_folder="/archive")
+        self.server.batch_selected = True
 
         def boom():
             raise RuntimeError("cycle broken")
@@ -456,11 +470,27 @@ class UIServerTest(unittest.TestCase):
         self.assertIn("cycle broken", response.json()["error"])
 
     def test_api_start_callback_ok(self):
+        self.server.operator_name = "Иванов И.И."
         self.server.archive = mock.Mock(root_folder="/archive")
+        self.server.batch_selected = True
         self.server.on_start = mock.Mock(return_value=True)
         response = self.client.post("/api/start")
         self.assertEqual(response.status_code, 200)
         self.server.on_start.assert_called_once()
+
+    def test_api_exit_rejected_with_selected_batch(self):
+        self.server.batch_selected = True
+        self.server.on_exit = mock.Mock(return_value=True)
+        response = self.client.post("/api/exit")
+        self.assertEqual(response.status_code, 409)
+        self.assertIn("выбранной партии", response.json()["error"])
+        self.server.on_exit.assert_not_called()
+
+    def test_api_exit_runs_without_selected_batch(self):
+        self.server.on_exit = mock.Mock(return_value=True)
+        response = self.client.post("/api/exit")
+        self.assertEqual(response.status_code, 200)
+        self.server.on_exit.assert_called_once()
 
     def test_api_diagnostics_endpoints(self):
         self.server.on_camera_diagnostic = mock.Mock(return_value=True)
@@ -471,13 +501,38 @@ class UIServerTest(unittest.TestCase):
             self.client.post("/api/diagnostics/vision-rules").status_code, 200,
         )
 
-    def test_api_distributor_diagnostic(self):
-        self.server.on_distributor_diagnostic = mock.Mock(return_value=True)
-        response = self.client.post("/api/distributor/diagnostic/DIST1_HOME")
+    def test_api_selected_frame_analysis_requires_selected_batch(self):
+        self.server.on_selected_model_analysis = mock.Mock(return_value=True)
+        self.server.line_status = {"state": "IDLE"}
+        response = self.client.post("/api/diagnostics/selected/TOP")
+        self.assertEqual(response.status_code, 409)
+        self.server.on_selected_model_analysis.assert_not_called()
+
+        self.server.batch_selected = True
+        self.server.line_status = {"state": "STOPPED"}
+        response = self.client.post("/api/diagnostics/selected/TOP")
         self.assertEqual(response.status_code, 200)
-        self.server.on_distributor_diagnostic.assert_called_once_with(
-            "DIST1_HOME",
-        )
+        self.server.on_selected_model_analysis.assert_called_once_with("TOP")
+
+        self.server.line_status = {"state": "RUNNING"}
+        response = self.client.post("/api/diagnostics/selected/TOP")
+        self.assertEqual(response.status_code, 409)
+        self.server.on_selected_model_analysis.assert_called_once_with("TOP")
+
+    def test_api_selected_frame_release_stays_available_for_cleanup(self):
+        self.server.on_selected_model_release = mock.Mock(return_value=True)
+        self.server.line_status = {"state": "STOPPED"}
+        self.server.batch_selected = True
+        response = self.client.post("/api/diagnostics/selected/release")
+        self.assertEqual(response.status_code, 200)
+        self.server.on_selected_model_release.assert_called_once_with()
+
+    def test_distributor_diagnostic_route_removed(self):
+        # Ручная диагностика заслонок убрана из программы: ни роута,
+        # ни callback'а на сервере не осталось.
+        self.assertFalse(hasattr(self.server, "on_distributor_diagnostic"))
+        response = self.client.post("/api/distributor/diagnostic/DIST1_HOME")
+        self.assertEqual(response.status_code, 404)
 
     def test_api_conveyor_speed_accepts_percent(self):
         self.server.on_conveyor_speed = mock.Mock(return_value=True)
@@ -520,7 +575,7 @@ class UIServerTest(unittest.TestCase):
             {"settle_time": -0.1, "review_time": 1},
             {"settle_time": 5.1, "review_time": 1},
             {"settle_time": 1, "review_time": -1},
-            {"settle_time": 1, "review_time": 30.1},
+            {"settle_time": 1, "review_time": 5.1},
             {"settle_time": True, "review_time": 1},
             {"settle_time": "1", "review_time": 1},
         )
@@ -631,6 +686,25 @@ class UIServerTest(unittest.TestCase):
             self.assertEqual(data["meta"]["category"], "GOOD")
             self.assertEqual(data["roles"][0]["role"], "TOP")
             self.assertIn("raw_url", data["roles"][0])
+
+    def test_archive_part_route_uses_metadata_from_batch_manifest(self):
+        archive = mock.Mock()
+        archive.get_part_info.return_value = {
+            "folder": "/unused/GOOD/part_0003",
+            "meta": {
+                "part_id": 3,
+                "category": "GOOD",
+                "defects": ["test-defect"],
+            },
+        }
+        archive.get_part_images.return_value = {}
+        self.server.archive = archive
+        response = self.client.get("/api/archive/part/3")
+        self.assertEqual(response.status_code, 200)
+        self.assertEqual(response.json()["meta"]["part_id"], 3)
+        self.assertEqual(
+            response.json()["meta"]["defects"], ["test-defect"],
+        )
 
     def test_archive_part_route_not_found(self):
         archive = mock.Mock()

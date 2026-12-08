@@ -118,7 +118,6 @@ class ProductionCycle(
         """Состояние шага, блокировки и телеметрия для HMI."""
         self._last_vision_results: dict = {}
         self._last_rule_results: list = []
-        self._frame_analysis_groups = self._empty_frame_analysis_groups()
 
         self._drain_start_time: float = 0
         self._fault_reason = None
@@ -275,7 +274,6 @@ class ProductionCycle(
             if accepted:
                 self._drain_start_time = 0
                 self._fault_reason = None
-                self._reset_frame_analysis()
                 # Деталь могла остаться под входными камерами ещё до пуска:
                 # первый шаг выполняется без движения ленты, чтобы она
                 # попала в учёт, а не уехала дальше непроверенной.
@@ -428,7 +426,7 @@ class ProductionCycle(
                             self._handle_fault(f"Ошибка ручного управления лентой: {jog_error}")
                             continue
                         if (
-                            self._process.get("phase") == "JOG_HOLD"
+                            self._process.get("phase") in ("JOG_HOLD", "JOG_STEP")
                             and not jog_status.get("busy")
                         ):
                             self._set_process(
@@ -577,8 +575,9 @@ class ProductionCycle(
             "time":      time.time(),
         }
         # UI получает только лёгкую ссылку на архивную запись. Само
-        # изображение не копируется в recent-кэш и не исчезает из архива,
-        # когда деталь покидает последние десять.
+        # изображение не копируется в recent-кэш: archive хранит
+        # изображения только последних корпусов, а метаданные и статистику
+        # партии не трогает.
         if self.archive:
             try:
                 archive_info = self.archive.get_part_info(part.id)

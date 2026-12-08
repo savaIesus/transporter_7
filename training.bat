@@ -10,6 +10,7 @@ pause
 exit /b 1
 
 :run
+if not defined TRAINING_CONVEYOR set "TRAINING_CONVEYOR=on"
 ".venv\Scripts\python.exe" -m training --open-browser %*
 set "EXIT_CODE=%ERRORLEVEL%"
 if not "%EXIT_CODE%"=="0" pause

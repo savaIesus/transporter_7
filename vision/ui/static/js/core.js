@@ -6,13 +6,12 @@
 
 // ─── Config ──────────────────────────────────────────────────
 
-const BOOT_INTERVAL        = 150;
+const BOOT_INTERVAL        = 80;
 const STATUS_INTERVAL_FAST   = 100;
 const STATUS_INTERVAL_MOTION = 60;
 const STATUS_INTERVAL_IDLE   = 500;
 const STATUS_OFFLINE_AFTER   = 1500;
 const PREVIEW_INTERVAL       = 180;
-const UPTIME_INTERVAL      = 1000;
 const MAIN_CAM_MIN_GAP     = 16;
 const LIVE_CAM_MIN_GAP     = 1000 / 30;
 
@@ -46,8 +45,8 @@ const CATEGORY_LABELS = {
     UNKNOWN: 'НЕ ОПРЕДЕЛЕНО',
 };
 
-const UI_READY_TIMEOUT   = 20000;
-const UI_READY_CHECK_INT = 100;
+const UI_READY_TIMEOUT   = 8000;
+const UI_READY_CHECK_INT = 40;
 
 // ─── State ───────────────────────────────────────────────────
 
@@ -58,7 +57,6 @@ const state = {
     currentCamera:       null,
     mode:                'RULES',
     modePending:         false,
-    startTime:           Date.now(),
     splashActive:        true,
     lastFrameTime:       0,
     lineState:           'IDLE',
@@ -77,24 +75,26 @@ const state = {
 
     statusReceived:      false,
     jogReceived:         false,
+    batchListRendered:   false,
+    thresholdsRendered:  false,
     uiRevealed:          false,
 
     jogActive:           false,
     jogBusy:             false,
+    jogControlMode:      'hold', // 'hold' (ЗАЖАТИЕ) | 'step' (1 ШАГ)
     jogTogglePending:    false,
     jogHoldDirection:    null,
+    jogStepPending:      false,
+    jogStepDirection:    null,
     jogHeartbeatTimer:   null,
     jogHeartbeatBusy:    false,
     jogReleasePending:   false,
     jogStartPromise:     null,
-    distributorDiagnosticPending: false,
-    distributorDiagnosticBackendBusy: false,
 
     selectedAnalysisActive: false,
     selectedAnalysisRole:   null,
     selectedAnalysisPending: false,
 
-    liveFps:              0.0,
     // Backend сообщает целевой режим, но изображение меняется асинхронно.
     // Бейдж использует displayedFrameKind — режим кадра, уже загруженного в
     // главное окно, а не только состояние камеры на сервере.
@@ -122,6 +122,10 @@ const state = {
     pendingAnalysisVersion: null,
     pendingFlushTimer:      null,
     lastLineStatus:         null,
+
+    operatorName:           '',
+    operatorEditable:       true,
+    batchSelected:          false,
 };
 
 // ─── Gallery state ───────────────────────────────────────────
@@ -144,22 +148,16 @@ const els = {
 
     main:             $('main'),
 
-    metricStep:       $('metric-step'),
-    metricUptime:     $('metric-uptime'),
-
     previewStrip:     $('preview-strip'),
     cameraLabel:      $('camera-label'),
     modeBadge:        $('mode-badge'),
     mainCamera:       $('main-camera'),
     cameraOverlay:    $('camera-overlay'),
-    viewModeToggle:   $('view-mode-toggle'),
     analyzeSelectedFrame: $('analyze-selected-frame'),
     cameraContainer:  null,
 
-    dist1Blade:       $('dist1-blade'),
-    dist2Blade:       $('dist2-blade'),
-    distributorDiagnostics: $('distributor-diagnostics'),
     controlError:      $('control-error'),
+    faultBanner:       $('fault-banner'),
 
     statsSummary:         $('stats-summary'),
     statsBody:            $('stats-body'),
@@ -174,12 +172,14 @@ const els = {
     statInline:       $('stat-inline'),
     lineCells:        $('line-cells'),
     processPhaseLabel: $('process-phase-label'),
+    processPhaseReel: $('process-phase-reel'),
+    processPhaseAnnounce: $('process-phase-announce'),
     processPhaseStep: $('process-phase-step'),
-    processStageTrack: $('process-stage-track'),
 
     jogPanel:         $('jog-panel'),
-
-    frameAnalysisPanel: $('frame-analysis-panel'),
+    jogModeSwitch:    $('jog-mode-switch'),
+    jogModeHold:      $('jog-mode-hold'),
+    jogModeStep:      $('jog-mode-step'),
 
     archiveSettingsOpen: $('archive-settings-open'),
     archiveSettingsGroup: $('archive-settings-group'),
@@ -190,24 +190,32 @@ const els = {
     archivePickFolder: $('archive-pick-folder'),
     archiveSettingsSave: $('archive-settings-save'),
     archiveRootPath: $('archive-root-path'),
-    archiveSettingsValidation: $('archive-settings-validation'),
     archiveSettingsStatus: $('archive-settings-status'),
-    archiveBatchId: $('archive-batch-id'),
-    archiveBatchGood: $('archive-batch-good'),
-    archiveBatchBad: $('archive-batch-bad'),
-    archiveBatchCleanup: $('archive-batch-cleanup'),
 
-    btnStart:         $('btn-start'),
-    btnPause:         $('btn-pause'),
-    btnResume:        $('btn-resume'),
+    operatorStatusGroup:  $('operator-status-group'),
+    operatorChip:         $('operator-chip'),
+    operatorCurrentName:  $('operator-current-name'),
+    operatorModal:        $('operator-modal'),
+    operatorModalBackdrop: $('operator-modal-backdrop'),
+    operatorModalTitle:   $('operator-modal-title'),
+    operatorModalSubtitle: $('operator-modal-subtitle'),
+    operatorModalClose:   $('operator-modal-close'),
+    operatorForm:         $('operator-form'),
+    operatorFioInput:     $('operator-fio-input'),
+    operatorSavedSection: $('operator-saved-section'),
+    operatorSavedList:    $('operator-saved-list'),
+    operatorError:        $('operator-error'),
+    operatorExitBtn:      $('operator-exit-btn'),
+    operatorCancelBtn:    $('operator-cancel-btn'),
+    operatorSubmitBtn:    $('operator-submit-btn'),
+
+    btnMain:          $('btn-main'),
     btnStop:          $('btn-stop'),
     btnExit:          $('btn-exit'),
 
     thresholdsPanel:      $('thresholds-panel'),
     thresholdsBody:       $('thresholds-body'),
     thresholdsStatus:     $('thresholds-status'),
-    thresholdsSave:       $('thresholds-save'),
-    thresholdsReset:      $('thresholds-reset'),
 
     galleryModal:     $('gallery-modal'),
     galleryGrid:      $('gallery-grid'),
@@ -216,6 +224,7 @@ const els = {
     galleryDecision:  $('gallery-decision'),
     galleryTime:      $('gallery-time'),
     galleryBatch:     $('gallery-batch'),
+    galleryOperator:  $('gallery-operator'),
     galleryDefects:   $('gallery-defects-list'),
     galleryClose:     $('gallery-close'),
     galleryModeDebug: $('gallery-mode-debug'),
@@ -365,7 +374,6 @@ function setIfChanged(el, value, animate = true) {
 function cameraRoleLabel(role) { return CAMERA_ROLE_LABELS[role] || role || '—'; }
 function lineStateLabel(value) { return LINE_STATE_LABELS[String(value || '').toUpperCase()] || value || '—'; }
 function categoryLabel(value) { return CATEGORY_LABELS[String(value || '').toUpperCase()] || value || '—'; }
-function formatFrameRate(value) { const n = Math.round(Number(value || 0)); return `${n} КАДР/С`; }
 // Немедленный статус — отменяет запланированный тик и делает внеплановый запрос
 let _statusLoopTimer = null;
 let _statusImmediatePending = false;
@@ -419,7 +427,7 @@ async function sendActiveCameraIfChanged(role) {
 
 function getStatusInterval() {
     const s = state.lineState;
-    if (state.controlPending || state.distributorDiagnosticPending || state.distributorDiagnosticBackendBusy) return STATUS_INTERVAL_MOTION;
+    if (state.controlPending) return STATUS_INTERVAL_MOTION;
     if (s === 'RUNNING' || s === 'PAUSED' || s === 'STOPPING') return STATUS_INTERVAL_FAST;
     if (state.serverExitRequested) return STATUS_INTERVAL_FAST;
     if (state.jogActive) return STATUS_INTERVAL_FAST;

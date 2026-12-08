@@ -36,7 +36,7 @@
         "spider_contacts_long_inscribed_rect_height_px": 18,
         "spider_contacts_long_y_filter_ratio": 3,
         "spider_long_omission_min_confidence": 0.3,
-        "spider_long_omission_allowed_thickness_px": 24,
+        "spider_long_omission_allowed_thickness_px": 20.5,
         "spider_long_omission_excess_component_min_px": 3,
         "spider_long_omission_top_line_max_residual_px": 5,
         "spider_long_omission_top_line_min_inlier_ratio": 0.9
@@ -51,7 +51,7 @@
         "spider_contacts_long_inscribed_rect_height_px": 18,
         "spider_contacts_long_y_filter_ratio": 3,
         "spider_long_omission_min_confidence": 0.2,
-        "spider_long_omission_allowed_thickness_px": 24,
+        "spider_long_omission_allowed_thickness_px": 20,
         "spider_long_omission_excess_component_min_px": 3,
         "spider_long_omission_top_line_max_residual_px": 5,
         "spider_long_omission_top_line_min_inlier_ratio": 0.9
